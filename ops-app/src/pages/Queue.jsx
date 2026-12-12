@@ -1,14 +1,27 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { ageLabel, formatDate, money, ops } from '../api'
-import { EmptyState, Icon, Spinner, StatusChip, STATUS_LIST, statusLabel } from '../ui'
+import {
+  EmptyState,
+  FlagChips,
+  Icon,
+  Spinner,
+  StatusChip,
+  STATUS_LIST,
+  bucketLabel,
+  bucketMeta,
+  statusAge,
+  statusLabel,
+} from '../ui'
 
-const TABS = ['ALL', 'DOCS_PENDING', 'SUBMITTED', 'MANUAL_REVIEW', 'SENIOR_REVIEW', 'SETTLED']
+const BUCKET_TABS = ['B', 'A', 'C', 'DOCS', 'CLOSED', 'ALL']
+const DEFAULT_BUCKET = 'B'
 
 export default function Queue() {
   const navigate = useNavigate()
   const [summary, setSummary] = useState(null)
   const [data, setData] = useState(null)
+  const [bucket, setBucket] = useState(DEFAULT_BUCKET)
   const [status, setStatus] = useState('ALL')
   const [claimType, setClaimType] = useState('ALL')
   const [sort, setSort] = useState('activity')
@@ -32,6 +45,7 @@ export default function Queue() {
   useEffect(() => {
     let active = true
     const params = new URLSearchParams()
+    if (bucket !== 'ALL') params.set('bucket', bucket)
     if (status !== 'ALL') params.set('status', status)
     if (claimType !== 'ALL') params.set('claim_type', claimType)
     if (sort) params.set('sort', sort)
@@ -47,20 +61,22 @@ export default function Queue() {
     return () => {
       active = false
     }
-  }, [status, claimType, sort, debounced])
+  }, [bucket, status, claimType, sort, debounced])
 
   const items = data?.items || []
-  const counts = data?.counts || {}
+  const buckets = data?.buckets || summary?.buckets || {}
+  const counts = data?.counts || summary?.counts || {}
+  const current = bucketMeta(bucket)
 
   return (
     <div className="page">
       <div className="ops-head">
         <div>
           <span className="eyebrow">Claims queue</span>
-          <h1>Everything in flight</h1>
+          <h1>Claims by next action</h1>
           <p className="muted">
-            Recent customer activity first. Claims with unread messages or missing documents are
-            flagged.
+            Every claim lands in a bucket so ops knows what to do next. Start with{' '}
+            <strong>B — Needs decision</strong>.
           </p>
         </div>
         <div className="refresh-note">
@@ -69,48 +85,78 @@ export default function Queue() {
       </div>
 
       <div className="stat-grid">
-        <StatCard label="Total claims" value={summary?.counts?.ALL ?? '—'} icon="inbox" />
         <StatCard
-          label="Needs action"
-          value={summary?.needs_action ?? '—'}
-          hint="Submitted or docs pending"
+          label="B — Needs decision"
+          value={buckets.B ?? '—'}
+          hint="Default queue"
           icon="alert"
-          tone="amber"
-        />
-        <StatCard
-          label="In review"
-          value={
-            summary
-              ? (summary.counts?.MANUAL_REVIEW || 0) +
-                (summary.counts?.SENIOR_REVIEW || 0) +
-                (summary.counts?.REJECT_RECOMMENDED || 0)
-              : '—'
-          }
-          icon="clock"
           tone="violet"
+          active={bucket === 'B'}
+          onClick={() => setBucket('B')}
         />
         <StatCard
-          label="New invalid intakes"
-          value={summary?.intake_new ?? '—'}
-          hint={`${summary?.intake_total ?? 0} recorded in total`}
-          icon="alert"
-          tone="red"
+          label="C — Needs verification"
+          value={buckets.C ?? '—'}
+          hint="Check before deciding"
+          icon="shield"
+          tone="amber"
+          active={bucket === 'C'}
+          onClick={() => setBucket('C')}
+        />
+        <StatCard
+          label="Docs — Chasing docs"
+          value={buckets.DOCS ?? '—'}
+          hint="Waiting on the customer"
+          icon="doc"
+          tone="amber"
+          active={bucket === 'DOCS'}
+          onClick={() => setBucket('DOCS')}
+        />
+        <StatCard
+          label="A — Likely fine"
+          value={buckets.A ?? '—'}
+          hint="Low-touch claims"
+          icon="check"
+          tone="green"
+          active={bucket === 'A'}
+          onClick={() => setBucket('A')}
         />
       </div>
 
       <div className="queue-card">
         <div className="status-tabs">
-          {TABS.map((tab) => (
+          {BUCKET_TABS.map((tab) => {
+            const meta = bucketMeta(tab)
+            return (
+              <button
+                key={tab}
+                type="button"
+                className={`status-tab ${bucket === tab ? 'active' : ''}`}
+                onClick={() => setBucket(tab)}
+              >
+                {tab === 'ALL' ? 'All claims' : `${meta.letter} — ${meta.label}`}
+                <span>{tab === 'ALL' ? buckets.ALL ?? items.length : buckets[tab] ?? 0}</span>
+              </button>
+            )
+          })}
+        </div>
+
+        <div className="bucket-head">
+          <div>
+            <strong>{bucketLabel(bucket)}</strong>
+            <span className="muted">
+              {current.hint} · {items.length} {items.length === 1 ? 'claim' : 'claims'}
+            </span>
+          </div>
+          {bucket !== DEFAULT_BUCKET && (
             <button
-              key={tab}
               type="button"
-              className={`status-tab ${status === tab ? 'active' : ''}`}
-              onClick={() => setStatus(tab)}
+              className="button ghost small"
+              onClick={() => setBucket(DEFAULT_BUCKET)}
             >
-              {tab === 'ALL' ? 'All claims' : statusLabel(tab)}
-              <span>{tab === 'ALL' ? counts.ALL || items.length : counts[tab] || 0}</span>
+              Back to needs decision
             </button>
-          ))}
+          )}
         </div>
 
         <div className="filter-row">
@@ -157,8 +203,14 @@ export default function Queue() {
 
         {data !== null && items.length === 0 && (
           <EmptyState
-            title="No claims match these filters"
-            body="Try clearing the search or switching to All claims."
+            title={
+              bucket === 'ALL' ? 'No claims match these filters' : `Nothing in ${bucketLabel(bucket)}`
+            }
+            body={
+              bucket === 'ALL'
+                ? 'Try clearing the search or switching buckets.'
+                : 'Other buckets may still have claims that need attention.'
+            }
           />
         )}
 
@@ -170,7 +222,7 @@ export default function Queue() {
                   <th>Claim</th>
                   <th>Customer</th>
                   <th>Vehicle</th>
-                  <th>Status</th>
+                  <th>Status &amp; flags</th>
                   <th className="num">Payout</th>
                   <th>Age</th>
                   <th />
@@ -207,6 +259,12 @@ export default function Queue() {
                     <td>
                       <div className="cell-stack">
                         <StatusChip status={claim.status} />
+                        {statusAge(claim) && (
+                          <span className={`sla-age ${statusAge(claim).tone}`}>
+                            {statusAge(claim).label}
+                          </span>
+                        )}
+                        <FlagChips flags={claim.flags} limit={2} />
                         {claim.new_activity && (
                           <span className="activity-chip">
                             <Icon name="chat" size={11} /> New activity
@@ -260,9 +318,14 @@ export default function Queue() {
   )
 }
 
-function StatCard({ label, value, hint, icon, tone }) {
+function StatCard({ label, value, hint, icon, tone, onClick, active }) {
   return (
-    <div className={`stat-card ${tone ? `tone-${tone}` : ''}`}>
+    <button
+      type="button"
+      onClick={onClick}
+      className={`stat-card ${tone ? `tone-${tone}` : ''} ${active ? 'active' : ''}`}
+      aria-pressed={active}
+    >
       <span className="stat-icon">
         <Icon name={icon} size={19} />
       </span>
@@ -271,6 +334,6 @@ function StatCard({ label, value, hint, icon, tone }) {
         <strong className="stat-value">{value}</strong>
         {hint && <span className="stat-hint">{hint}</span>}
       </div>
-    </div>
+    </button>
   )
 }

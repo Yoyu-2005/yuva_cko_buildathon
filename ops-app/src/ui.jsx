@@ -32,6 +32,66 @@ const TONE = {
 
 export const STATUS_LIST = Object.keys(STATUS_LABELS)
 
+export const BUCKETS = [
+  { key: 'A', letter: 'A', label: 'Likely fine', hint: 'Routine or already approved' },
+  { key: 'B', letter: 'B', label: 'Needs decision', hint: 'Ops decision required' },
+  { key: 'C', letter: 'C', label: 'Needs verification', hint: 'Check before deciding' },
+  { key: 'DOCS', letter: 'Docs', label: 'Chasing docs', hint: 'Waiting on the customer' },
+  { key: 'CLOSED', letter: 'Closed', label: 'Closed', hint: 'Settled, rejected or closed' },
+  { key: 'ALL', letter: 'All', label: 'All claims', hint: 'Everything' },
+]
+
+export const FLAG_LABELS = {
+  EARLY_CLAIM: 'Early claim',
+  LATE_INTIMATION: 'Late intimation',
+  DUPLICATE_SUSPECTED: 'Duplicate?',
+  TOTAL_LOSS_CANDIDATE: 'Total loss?',
+  HIGH_VALUE: 'High value',
+  ZERO_DEP_EXHAUSTED: 'Zero-dep used',
+  NCB_ADVISORY: 'NCB advisory',
+  POLICY_INACTIVE: 'Policy inactive',
+  EXCLUSION: 'Exclusion',
+}
+
+export function bucketMeta(key) {
+  return BUCKETS.find((item) => item.key === key) || BUCKETS[BUCKETS.length - 1]
+}
+
+export function bucketLabel(key) {
+  const meta = bucketMeta(key)
+  return meta.key === 'ALL' ? meta.label : `${meta.letter} — ${meta.label}`
+}
+
+export function flagLabel(flag) {
+  return FLAG_LABELS[flag] || String(flag).replaceAll('_', ' ').toLowerCase()
+}
+
+export function statusAge(claim) {
+  if (!claim || !['MANUAL_REVIEW', 'SENIOR_REVIEW'].includes(claim.status)) return null
+  const then = new Date(claim.status_updated_at)
+  if (Number.isNaN(then.getTime())) return null
+  const hours = (Date.now() - then.getTime()) / 3600000
+  if (hours > 48) return { tone: 'red', label: `${Math.floor(hours / 24)}d in status` }
+  if (hours > 24) return { tone: 'amber', label: `${Math.floor(hours)}h in status` }
+  return null
+}
+
+export function FlagChips({ flags, limit = 3 }) {
+  const list = flags || []
+  if (list.length === 0) return null
+  const shown = list.slice(0, limit)
+  return (
+    <span className="flag-row">
+      {shown.map((flag) => (
+        <span className="flag-chip" key={flag} title={flagLabel(flag)}>
+          {flagLabel(flag)}
+        </span>
+      ))}
+      {list.length > limit && <span className="flag-more">+{list.length - limit}</span>}
+    </span>
+  )
+}
+
 export function statusLabel(status) {
   return STATUS_LABELS[status] || status
 }

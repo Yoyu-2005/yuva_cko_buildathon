@@ -1,7 +1,17 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { formatDate, formatDateTime, money, ops } from '../api'
-import { Icon, PayoutBreakdown, Spinner, StatusChip, statusLabel } from '../ui'
+import {
+  FlagChips,
+  Icon,
+  PayoutBreakdown,
+  Spinner,
+  StatusChip,
+  bucketLabel,
+  flagLabel,
+  statusAge,
+  statusLabel,
+} from '../ui'
 
 const CAUSE_LABELS = {
   collision: 'Collision',
@@ -30,6 +40,7 @@ export default function ClaimDetail() {
   const [messages, setMessages] = useState([])
   const [messageBody, setMessageBody] = useState('')
   const [sendingMessage, setSendingMessage] = useState(false)
+  const [nudging, setNudging] = useState(false)
 
   async function refresh() {
     const data = await ops(`/api/ops/claims/${id}`)
@@ -109,6 +120,21 @@ export default function ClaimDetail() {
     }
   }
 
+  async function nudgeCustomer() {
+    setNudging(true)
+    setError('')
+    try {
+      const data = await ops(`/api/ops/claims/${id}/nudge`, { method: 'POST' })
+      setClaim(data)
+      const sent = data.reminders_sent ?? 1
+      setFlash(`Reminder ${sent} of 3 sent to the customer.`)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setNudging(false)
+    }
+  }
+
   if (error && !claim) {
     return (
       <div className="page">
@@ -131,6 +157,32 @@ export default function ClaimDetail() {
   const allowed = claim.allowed_transitions || []
   const submitted = new Set((claim.documents || []).map((doc) => doc.doc_type))
   const declarations = claim.declarations || {}
+  const payoutForAction = claim.approved_amount_inr ?? claim.estimated_payable_inr ?? 0
+  const suggestions =
+    {
+      MANUAL_REVIEW: [
+        { status: 'APPROVED', label: `Approve ${money(payoutForAction)}`, amount: true },
+        { status: 'REJECT_RECOMMENDED', label: 'Recommend rejection' },
+      ],
+      SENIOR_REVIEW: [
+        { status: 'APPROVED', label: `Approve ${money(payoutForAction)}`, amount: true },
+        { status: 'MANUAL_REVIEW', label: 'Send back to review' },
+      ],
+      REJECT_RECOMMENDED: [
+        { status: 'REJECTED', label: 'Confirm rejection' },
+        { status: 'APPROVED', label: 'Approve instead', amount: true },
+      ],
+      SUBMITTED: [
+        { status: 'MANUAL_REVIEW', label: 'Start review' },
+        { status: 'APPROVED', label: `Approve ${money(payoutForAction)}`, amount: true },
+      ],
+    }[claim.status] || []
+  const age = statusAge(claim)
+
+  function choose(action) {
+    setTarget(action.status)
+    setAmount(action.amount ? String(payoutForAction) : '')
+  }
 
   return (
     <div className="page">
@@ -149,6 +201,8 @@ export default function ClaimDetail() {
           <div className="title-row">
             <h1>{claim.claim_id}</h1>
             <StatusChip status={claim.status} />
+            {claim.bucket && <span className="bucket-pill">{bucketLabel(claim.bucket)}</span>}
+            {age && <span className={`sla-age ${age.tone}`}>{age.label}</span>}
             {claim.channel === 'api' && <span className="chan-pill">API</span>}
           </div>
           <p className="muted">
@@ -163,6 +217,16 @@ export default function ClaimDetail() {
           <strong>{money(claim.approved_amount_inr ?? claim.estimated_payable_inr)}</strong>
         </div>
       </div>
+
+      {claim.status === 'CUSTOMER_CONFIRMATION_PENDING' && (
+        <div className="waiting-banner">
+          <Icon name="clock" size={16} />
+          <span>
+            Waiting on the customer to confirm the no-claim-bonus trade-off. In Phase 2 this is a
+            status only — there is no customer accept/decline action yet.
+          </span>
+        </div>
+      )}
 
       {error && <div className="error-box">{error}</div>}
 
@@ -228,6 +292,41 @@ export default function ClaimDetail() {
                 <span>Customer description</span>
                 <p>{claim.description}</p>
               </div>
+            )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <h2>Triage</h2>
+              <span className="bucket-pill">{bucketLabel(claim.bucket || 'B')}</span>
+            </div>
+            {(claim.flags || []).length === 0 ? (
+              <p className="muted">No risk flags on this claim.</p>
+            ) : (
+              <ul className="flag-list">
+                {claim.flags.map((flag) => (
+                  <li key={flag}>
+                    <span className="flag-chip">{flagLabel(flag)}</span>
+                    <span className="muted">{flag}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {claim.decision_rule && (
+              <div className="rule-line">
+                <span>Why it is here</span>
+                <strong>{claim.decision_rule}</strong>
+                <p>{claim.decision_reason}</p>
+              </div>
+            )}
+            {claim.duplicate_of && (
+              <p className="muted small">
+                Possible duplicate of{' '}
+                <Link className="row-link" to={`/claims/${claim.duplicate_of}`}>
+                  {claim.duplicate_of}
+                </Link>
+                .
+              </p>
             )}
           </section>
 
@@ -397,65 +496,88 @@ export default function ClaimDetail() {
             <div className="panel-head">
               <h2>Take action</h2>
             </div>
-            {allowed.length === 0 ? (
+            {claim.status === 'CUSTOMER_CONFIRMATION_PENDING' ? (
+              <p className="muted">
+                Waiting on customer. Phase 2 has no accept/decline action, so this claim stays here
+                until a later phase adds the customer response.
+              </p>
+            ) : allowed.length === 0 ? (
               <p className="muted">This claim is in a terminal state. No further transitions.</p>
             ) : (
-              <form onSubmit={applyStatus} className="action-form">
-                <label className="field">
-                  <span>Move to</span>
-                  <select value={target} onChange={(event) => setTarget(event.target.value)}>
-                    <option value="">Choose next status…</option>
-                    {allowed.map((status) => (
-                      <option key={status} value={status}>
-                        {statusLabel(status)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                {AMOUNT_STATUSES.includes(target) && (
+              <>
+                {suggestions.length > 0 && (
+                  <div className="next-actions">
+                    <span className="muted small">Suggested next step</span>
+                    <div className="quick-row">
+                      {suggestions.map((action) => (
+                        <button
+                          key={action.status}
+                          type="button"
+                          className="quick-btn"
+                          onClick={() => choose(action)}
+                        >
+                          {action.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <form onSubmit={applyStatus} className="action-form">
                   <label className="field">
-                    <span>Approved / settled amount (₹)</span>
-                    <input
-                      type="number"
-                      min="0"
-                      value={amount}
-                      onChange={(event) => setAmount(event.target.value)}
-                      placeholder={String(claim.estimated_payable_inr ?? 0)}
+                    <span>Move to</span>
+                    <select value={target} onChange={(event) => setTarget(event.target.value)}>
+                      <option value="">Choose next status…</option>
+                      {allowed.map((status) => (
+                        <option key={status} value={status}>
+                          {statusLabel(status)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {AMOUNT_STATUSES.includes(target) && (
+                    <label className="field">
+                      <span>Approved / settled amount (₹)</span>
+                      <input
+                        type="number"
+                        min="0"
+                        value={amount}
+                        onChange={(event) => setAmount(event.target.value)}
+                        placeholder={String(claim.estimated_payable_inr ?? 0)}
+                      />
+                    </label>
+                  )}
+
+                  <label className="field">
+                    <span>
+                      {target === 'REJECTED'
+                        ? 'Customer-facing rejection reason (required)'
+                        : 'Internal note (optional)'}
+                    </span>
+                    <textarea
+                      rows={3}
+                      value={note}
+                      onChange={(event) => setNote(event.target.value)}
+                      placeholder="Why are you making this change?"
                     />
                   </label>
-                )}
 
-                <label className="field">
-                  <span>Internal note (optional)</span>
-                  <textarea
-                    rows={3}
-                    value={note}
-                    onChange={(event) => setNote(event.target.value)}
-                    placeholder="Why are you making this change?"
-                  />
-                </label>
+                  {target === 'REJECTED' && (
+                    <div className="note-preview">
+                      <span>The customer will be told:</span>
+                      <strong>{note.trim() || 'Add a note before confirming rejection.'}</strong>
+                    </div>
+                  )}
 
-                <button className="button primary wide" type="submit" disabled={saving || !target}>
-                  {saving ? 'Saving…' : 'Apply status change'}
-                </button>
+                  <button className="button primary wide" type="submit" disabled={saving || !target}>
+                    {saving ? 'Saving…' : 'Apply status change'}
+                  </button>
 
-                <div className="quick-row">
-                  {allowed.slice(0, 3).map((status) => (
-                    <button
-                      key={status}
-                      type="button"
-                      className="quick-btn"
-                      onClick={() => setTarget(status)}
-                    >
-                      {statusLabel(status)}
-                    </button>
-                  ))}
-                </div>
-                <p className="muted action-hint">
-                  Customers see the new status instantly on their tracking page.
-                </p>
-              </form>
+                  <p className="muted action-hint">
+                    Customers see the new status instantly on their tracking page.
+                  </p>
+                </form>
+              </>
             )}
           </section>
 
@@ -481,12 +603,26 @@ export default function ClaimDetail() {
             <section className="panel">
               <div className="panel-head">
                 <h2>Missing documents</h2>
+                <span className="muted small">{claim.reminders_sent || 0} of 3 reminders</span>
               </div>
               <ul className="missing-list">
                 {claim.missing_documents.map((code) => (
                   <li key={code}>{meta?.doc_labels?.[code] || code}</li>
                 ))}
               </ul>
+              <button
+                type="button"
+                className="button ghost wide"
+                onClick={nudgeCustomer}
+                disabled={nudging || claim.status !== 'DOCS_PENDING' || (claim.reminders_sent || 0) >= 3}
+              >
+                {nudging ? 'Sending…' : 'Nudge customer for documents'}
+              </button>
+              {(claim.reminders_sent || 0) >= 3 && (
+                <p className="muted small">
+                  Three reminders sent. The SLA job will auto-close this claim after 15 days.
+                </p>
+              )}
             </section>
           )}
         </aside>
