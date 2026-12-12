@@ -297,15 +297,19 @@ export default function ClaimDetail() {
         </div>
       </div>
 
-      {(claim.notifications || []).length > 0 && (
-        <section className="card updates-card">
-          <div className="card-head">
-            <div>
-              <span className="eyebrow">Updates</span>
-              <h2>What's happened so far</h2>
-              <p className="muted">Newest first.</p>
-            </div>
+      <section className="card updates-card">
+        <div className="card-head">
+          <div>
+            <span className="eyebrow">Updates</span>
+            <h2>What's happened so far</h2>
+            <p className="muted">
+              {(claim.notifications || []).length > 0
+                ? 'Newest first.'
+                : 'Nothing yet — we’ll post here when your claim moves.'}
+            </p>
           </div>
+        </div>
+        {(claim.notifications || []).length > 0 && (
           <ul className="updates-list">
             {claim.notifications.map((item, index) => (
               <li key={item.id || index}>
@@ -317,8 +321,8 @@ export default function ClaimDetail() {
               </li>
             ))}
           </ul>
-        </section>
-      )}
+        )}
+      </section>
 
       <ol className="flow">
         {STAGES.map((label, index) => (
