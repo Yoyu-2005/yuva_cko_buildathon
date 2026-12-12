@@ -3,11 +3,12 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { api, formatDate, formatDateTime, getToken, money } from '../api'
 import { Breakdown, Icon, Spinner, StatusChip } from '../ui'
 
-const CLOSED = ['REJECTED', 'SETTLED', 'AUTO_CLOSED']
+const CLOSED = ['REJECTED', 'SETTLED', 'AUTO_CLOSED', 'WITHDRAWN']
 
 function stageIndex(status) {
   if (status === 'SETTLED') return 3
-  if (['FAST_TRACK_APPROVED', 'APPROVED', 'REJECTED', 'AUTO_CLOSED'].includes(status)) return 2
+  if (['FAST_TRACK_APPROVED', 'APPROVED', 'REJECTED', 'AUTO_CLOSED', 'WITHDRAWN'].includes(status))
+    return 2
   if (
     ['MANUAL_REVIEW', 'SENIOR_REVIEW', 'REJECT_RECOMMENDED', 'CUSTOMER_CONFIRMATION_PENDING'].includes(
       status,
@@ -29,6 +30,12 @@ export default function ClaimDetail() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [justFiled, setJustFiled] = useState(search.get('filed') === '1')
+  const [messages, setMessages] = useState([])
+  const [messageBody, setMessageBody] = useState('')
+  const [sendingMessage, setSendingMessage] = useState(false)
+  const [confirmWithdraw, setConfirmWithdraw] = useState(false)
+  const [withdrawing, setWithdrawing] = useState(false)
+  const [reminderBusy, setReminderBusy] = useState(false)
 
   async function refresh() {
     const data = await api(`/api/customer/claims/${id}`)
@@ -41,7 +48,13 @@ export default function ClaimDetail() {
       navigate('/', { replace: true })
       return
     }
-    Promise.all([refresh(), api('/api/meta').then((res) => setMeta(res))]).catch((err) => {
+    Promise.all([
+      refresh(),
+      api('/api/meta').then((res) => setMeta(res)),
+      api(`/api/customer/claims/${id}/messages`)
+        .then((res) => setMessages(res.items || []))
+        .catch(() => {}),
+    ]).catch((err) => {
       setError(err.message)
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -92,6 +105,56 @@ export default function ClaimDetail() {
     }
   }
 
+  async function sendMessage(event) {
+    event.preventDefault()
+    if (!messageBody.trim()) return
+    setSendingMessage(true)
+    setError('')
+    try {
+      const message = await api(`/api/customer/claims/${id}/messages`, {
+        method: 'POST',
+        body: { body: messageBody },
+      })
+      setMessages((prev) => [...prev, message])
+      setMessageBody('')
+      await refresh()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSendingMessage(false)
+    }
+  }
+
+  async function withdrawClaim() {
+    setWithdrawing(true)
+    setError('')
+    try {
+      const data = await api(`/api/customer/claims/${id}/withdraw`, { method: 'POST' })
+      setClaim(data)
+      setConfirmWithdraw(false)
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setWithdrawing(false)
+    }
+  }
+
+  async function setRenewalReminder(optIn) {
+    setReminderBusy(true)
+    setError('')
+    try {
+      await api(`/api/customer/claims/${id}/renewal-reminder`, {
+        method: 'POST',
+        body: { opt_in: optIn },
+      })
+      await refresh()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setReminderBusy(false)
+    }
+  }
+
   if (error && !claim) {
     return (
       <div className="container narrow">
@@ -116,6 +179,15 @@ export default function ClaimDetail() {
   const closed = CLOSED.includes(claim.status)
   const amount = claim.approved_amount_inr ?? claim.estimated_payable_inr
   const presentDocs = new Set((claim.documents || []).map((doc) => doc.doc_type))
+  const policyEnd = claim.policy?.end_date
+  let renewalDays = null
+  if (policyEnd) {
+    const end = new Date(`${policyEnd}T00:00:00`)
+    const todayDate = new Date()
+    todayDate.setHours(0, 0, 0, 0)
+    renewalDays = Math.ceil((end.getTime() - todayDate.getTime()) / 86400000)
+  }
+  const renewingSoon = renewalDays !== null && renewalDays >= 0 && renewalDays <= 30
 
   return (
     <div className="container detail">
@@ -182,6 +254,21 @@ export default function ClaimDetail() {
         </div>
       </div>
 
+      {renewingSoon && !closed && (
+        <div className="next-banner tone-blue renewal-banner">
+          <div className="next-icon">
+            <Icon name="spark" size={20} />
+          </div>
+          <div>
+            <strong>Your policy renews soon</strong>
+            <p>
+              Cover ends {formatDate(policyEnd)}. Ask us about adding zero-dep cover before the
+              renewal so future repairs are paid in full.
+            </p>
+          </div>
+        </div>
+      )}
+
       {error && <div className="error-box">{error}</div>}
 
       <div className="detail-grid">
@@ -200,6 +287,10 @@ export default function ClaimDetail() {
               {requiredDocs.map((doc) => {
                 const uploaded = (claim.documents || []).find((item) => item.doc_type === doc.code)
                 const isBusy = busy === doc.code
+                const addedAfterFiling =
+                  uploaded?.uploaded_at &&
+                  claim.created_at &&
+                  uploaded.uploaded_at > claim.created_at
                 return (
                   <div className={`doc-row ${uploaded ? 'has' : ''}`} key={doc.code}>
                     <span className="doc-icon">
@@ -211,14 +302,15 @@ export default function ClaimDetail() {
                         {uploaded?.file_name
                           ? uploaded.file_name
                           : uploaded
-                            ? 'Marked ready — attach a file if you have one'
+                            ? 'Marked ready'
                             : 'Needed for this claim'}
                       </span>
+                      {addedAfterFiling && <span className="added-tag">Added after filing</span>}
                     </div>
-                    {!closed && (
+                    {!closed && !uploaded && (
                       <div className="doc-actions">
-                        <label className={`button tiny ${uploaded ? 'ghost' : 'soft'}`}>
-                          {isBusy ? 'Uploading…' : uploaded?.file_name ? 'Replace' : 'Add file'}
+                        <label className={`button tiny soft`}>
+                          {isBusy ? 'Uploading…' : 'Add document'}
                           <input
                             type="file"
                             accept=".jpg,.jpeg,.png,.pdf"
@@ -230,16 +322,14 @@ export default function ClaimDetail() {
                             }}
                           />
                         </label>
-                        {!uploaded && (
-                          <button
-                            type="button"
-                            className="button tiny ghost"
-                            disabled={isBusy}
-                            onClick={() => markReady(doc.code)}
-                          >
-                            I have it
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          className="button tiny ghost"
+                          disabled={isBusy}
+                          onClick={() => markReady(doc.code)}
+                        >
+                          I have it
+                        </button>
                       </div>
                     )}
                   </div>
@@ -257,6 +347,53 @@ export default function ClaimDetail() {
             onSaved={refresh}
             setError={setError}
           />
+
+          <section className="card chat-card">
+            <div className="card-head">
+              <div>
+                <h2>Message the claims team</h2>
+                <p className="muted">Typically replies within a few hours.</p>
+              </div>
+            </div>
+            <div className="chat-thread">
+              {messages.length === 0 ? (
+                <p className="muted chat-empty">
+                  No messages yet. Ask us anything about this claim.
+                </p>
+              ) : (
+                messages.map((message) => (
+                  <div
+                    key={message.id}
+                    className={`chat-bubble ${message.sender === 'customer' ? 'mine' : 'theirs'}`}
+                  >
+                    <span className="chat-meta">
+                      {message.sender === 'customer' ? 'You' : 'Claims team'} ·{' '}
+                      {formatDateTime(message.created_at)}
+                    </span>
+                    <p>{message.body}</p>
+                  </div>
+                ))
+              )}
+            </div>
+            {!closed && (
+              <form className="chat-form" onSubmit={sendMessage}>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  value={messageBody}
+                  onChange={(event) => setMessageBody(event.target.value)}
+                  placeholder="Type your message…"
+                />
+                <button
+                  type="submit"
+                  className="button primary small"
+                  disabled={sendingMessage || !messageBody.trim()}
+                >
+                  {sendingMessage ? 'Sending…' : 'Send'}
+                </button>
+              </form>
+            )}
+          </section>
 
           <section className="card">
             <h2>Activity</h2>
@@ -279,7 +416,16 @@ export default function ClaimDetail() {
           <div className="card payout-card">
             <h2>Payout preview</h2>
             {claim.payout ? (
-              <Breakdown payout={claim.payout} ncb={claim.ncb} compact />
+              <Breakdown
+                payout={claim.payout}
+                ncb={claim.ncb}
+                compact
+                policy={claim.policy}
+                claimType={claim.claim_type}
+                claimId={id}
+                renewalReminder={claim.renewal_reminder}
+                onRenewalReminder={setRenewalReminder}
+              />
             ) : (
               <p className="muted">Add a repair estimate to see your payout.</p>
             )}
@@ -313,7 +459,8 @@ export default function ClaimDetail() {
                   <dt>Garage</dt>
                   <dd>
                     {claim.garage.name}
-                    <span className="muted"> · {claim.garage.city}</span>
+                    {claim.garage.city ? <span className="muted"> · {claim.garage.city}</span> : null}
+                    {claim.garage.custom && <span className="added-tag">Out of network</span>}
                   </dd>
                 </div>
               )}
@@ -325,6 +472,23 @@ export default function ClaimDetail() {
               </div>
             )}
           </div>
+
+          {claim.withdrawable && (
+            <div className="card withdraw-card">
+              <h2>Withdraw this claim</h2>
+              <p className="muted">
+                If you no longer want to claim, you can withdraw before settlement and keep your
+                no-claim bonus.
+              </p>
+              <button
+                type="button"
+                className="button ghost small"
+                onClick={() => setConfirmWithdraw(true)}
+              >
+                Withdraw claim
+              </button>
+            </div>
+          )}
 
           <div className="help-card">
             <Icon name="info" size={18} />
@@ -338,6 +502,50 @@ export default function ClaimDetail() {
           </div>
         </aside>
       </div>
+
+      {confirmWithdraw && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true">
+          <div className="modal-card">
+            <span className="eyebrow">Withdraw claim</span>
+            <h2>Withdraw this claim?</h2>
+            <div className="withdraw-compare">
+              <div>
+                <span className="muted">You give up</span>
+                <strong>{money(amount)}</strong>
+                <small>estimated payout</small>
+              </div>
+              <div>
+                <span className="muted">You keep</span>
+                <strong>{money(claim.ncb?.at_stake_inr || 0)}</strong>
+                <small>no-claim bonus at renewal</small>
+              </div>
+            </div>
+            <p className="muted">
+              You'd give up {money(amount)} but keep your{' '}
+              {money(claim.ncb?.at_stake_inr || 0)} no-claim bonus at renewal. This cannot be
+              undone.
+            </p>
+            <div className="button-row">
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() => setConfirmWithdraw(false)}
+                disabled={withdrawing}
+              >
+                Keep claim
+              </button>
+              <button
+                type="button"
+                className="button primary"
+                onClick={withdrawClaim}
+                disabled={withdrawing}
+              >
+                {withdrawing ? 'Withdrawing…' : 'Yes, withdraw'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -352,6 +560,10 @@ function describeEvent(event) {
     ESTIMATE_UPDATED: 'Repair estimate updated',
     SEEDED: 'Claim created',
     INTAKE_BLOCKED: 'Intake stopped',
+    CLAIM_WITHDRAWN: 'Claim withdrawn',
+    MESSAGE_SENT: 'Message sent',
+    RENEWAL_REMINDER_SET: 'Renewal reminder set',
+    RENEWAL_REMINDER_DISMISSED: 'Renewal reminder dismissed',
   }
   return map[event.action] || String(event.action).replaceAll('_', ' ').toLowerCase()
 }

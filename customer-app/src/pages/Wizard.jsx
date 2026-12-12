@@ -29,6 +29,8 @@ function initialForm() {
       commercial_use: false,
     },
     garage_id: '',
+    useCustomGarage: false,
+    custom_garage: { name: '', address: '', phone: '' },
   }
 }
 
@@ -131,7 +133,14 @@ export default function Wizard() {
       claim_type: form.claim_type,
       incident_date: form.incident_date,
       reported_at: localNow(),
-      garage_id: form.garage_id || null,
+      garage_id: form.useCustomGarage ? null : form.garage_id || null,
+      custom_garage: form.useCustomGarage
+        ? {
+            name: form.custom_garage.name,
+            address: form.custom_garage.address,
+            phone: form.custom_garage.phone,
+          }
+        : null,
       description: form.description,
       declarations: form.declarations,
       documents_submitted: submittedForPayload,
@@ -153,6 +162,10 @@ export default function Wizard() {
     setForm((prev) => ({ ...prev, declarations: { ...prev.declarations, [key]: value } }))
   }
 
+  function patchCustomGarage(patch) {
+    setForm((prev) => ({ ...prev, custom_garage: { ...prev.custom_garage, ...patch } }))
+  }
+
   function chooseType(claimType) {
     setError('')
     setPreview(null)
@@ -164,6 +177,7 @@ export default function Wizard() {
         cause: claimType === 'theft' ? 'theft' : 'collision',
       },
       garage_id: claimType === 'theft' ? '' : prev.garage_id,
+      useCustomGarage: claimType === 'theft' ? false : prev.useCustomGarage,
     }))
     setDocs({})
     setEstimate([])
@@ -238,9 +252,16 @@ export default function Wizard() {
       const ok = await checkIncident()
       if (!ok) return
     }
-    if (currentKey === 'garage' && !form.garage_id) {
-      setError('Choose the garage where your car will be repaired.')
-      return
+    if (currentKey === 'garage') {
+      if (form.useCustomGarage) {
+        if (!form.custom_garage.name.trim()) {
+          setError('Enter the name of the garage repairing your car.')
+          return
+        }
+      } else if (!form.garage_id) {
+        setError('Choose the garage where your car will be repaired.')
+        return
+      }
     }
     if (currentKey === 'review') {
       await submit()
@@ -468,27 +489,83 @@ export default function Wizard() {
             <div>
               <span className="eyebrow">Step 2</span>
               <h2>Where will you get it repaired?</h2>
-              <p className="muted">Pick a garage near you. Network garages settle faster.</p>
+              <p className="muted">
+                Network garages settle directly. You can also use your own garage.
+              </p>
             </div>
           </div>
           <div className="choice-grid garages">
-            {garages.map((garage) => (
-              <button
-                key={garage.garage_id}
-                type="button"
-                className={`garage-card ${form.garage_id === garage.garage_id ? 'selected' : ''}`}
-                onClick={() => patchForm({ garage_id: garage.garage_id })}
-              >
-                <span className="garage-main">
-                  <strong>{garage.name}</strong>
-                  <span className="muted">{garage.city}</span>
-                </span>
-                <span className={`pill ${garage.network ? 'pill-green' : 'pill-grey'}`}>
-                  {garage.network ? 'Network' : 'Non-network'}
-                </span>
-              </button>
-            ))}
+            {[...garages]
+              .sort((a, b) => Number(b.network) - Number(a.network))
+              .map((garage) => (
+                <button
+                  key={garage.garage_id}
+                  type="button"
+                  className={`garage-card ${
+                    !form.useCustomGarage && form.garage_id === garage.garage_id ? 'selected' : ''
+                  }`}
+                  onClick={() => patchForm({ garage_id: garage.garage_id, useCustomGarage: false })}
+                >
+                  <span className="garage-main">
+                    <strong>{garage.name}</strong>
+                    <span className="muted">{garage.city}</span>
+                  </span>
+                  <span className={`pill ${garage.network ? 'pill-green' : 'pill-grey'}`}>
+                    {garage.network ? 'Cashless ✓' : 'Non-network'}
+                  </span>
+                </button>
+              ))}
           </div>
+
+          <button
+            type="button"
+            className={`garage-card other ${form.useCustomGarage ? 'selected' : ''}`}
+            onClick={() => patchForm({ useCustomGarage: true })}
+          >
+            <span className="garage-main">
+              <strong>Other garage</strong>
+              <span className="muted">Use a garage that isn't in our network.</span>
+            </span>
+            <span className="pill pill-grey">Out of network</span>
+          </button>
+
+          {form.useCustomGarage && (
+            <div className="custom-garage">
+              <p className="muted custom-garage-note">
+                Pay the garage yourself — we'll reimburse the approved amount. Cashless is only at
+                network garages.
+              </p>
+              <label className="field">
+                <span>Garage name</span>
+                <input
+                  value={form.custom_garage.name}
+                  maxLength={120}
+                  onChange={(event) => patchCustomGarage({ name: event.target.value })}
+                  placeholder="e.g. Sharma Auto Works"
+                />
+              </label>
+              <div className="two-col">
+                <label className="field">
+                  <span>Address (optional)</span>
+                  <input
+                    value={form.custom_garage.address}
+                    maxLength={300}
+                    onChange={(event) => patchCustomGarage({ address: event.target.value })}
+                    placeholder="Street, area, city"
+                  />
+                </label>
+                <label className="field">
+                  <span>Phone (optional)</span>
+                  <input
+                    value={form.custom_garage.phone}
+                    maxLength={20}
+                    onChange={(event) => patchCustomGarage({ phone: event.target.value })}
+                    placeholder="+91 98765 43210"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -650,7 +727,12 @@ export default function Wizard() {
                   </span>
                 </div>
 
-                <Breakdown payout={preview.payout} ncb={preview.ncb} />
+                <Breakdown
+                  payout={preview.payout}
+                  ncb={preview.ncb}
+                  policy={policy}
+                  claimType={form.claim_type}
+                />
 
                 {preview.missing_documents.length > 0 && (
                   <div className="soft-warning amber">
@@ -678,7 +760,9 @@ export default function Wizard() {
                   <div>
                     <span className="muted">Garage</span>
                     <strong>
-                      {garages.find((g) => g.garage_id === form.garage_id)?.name || 'Not needed'}
+                      {form.useCustomGarage
+                        ? form.custom_garage.name || 'Other garage'
+                        : garages.find((g) => g.garage_id === form.garage_id)?.name || 'Not needed'}
                     </strong>
                   </div>
                   <div>

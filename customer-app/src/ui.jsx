@@ -12,6 +12,7 @@ const STATUS_LABELS = {
   REJECTED: 'Rejected',
   SETTLED: 'Settled',
   AUTO_CLOSED: 'Closed',
+  WITHDRAWN: 'Withdrawn',
 }
 
 const STATUS_TONE = {
@@ -26,6 +27,7 @@ const STATUS_TONE = {
   REJECT_RECOMMENDED: 'violet',
   REJECTED: 'red',
   AUTO_CLOSED: 'grey',
+  WITHDRAWN: 'grey',
 }
 
 export function StatusChip({ status }) {
@@ -108,8 +110,39 @@ export function Icon({ name, size = 20 }) {
   )
 }
 
-export function Breakdown({ payout, ncb, compact = false }) {
+export function Breakdown({
+  payout,
+  ncb,
+  compact = false,
+  policy = null,
+  claimType = null,
+  claimId = null,
+  renewalReminder = null,
+  onRenewalReminder = null,
+}) {
   if (!payout) return null
+  const zeroDepNote = (() => {
+    if (claimType === 'theft') return null
+    if (payout.zero_dep_applied) return null
+    if (!(payout.depreciation_inr > 0)) return null
+    if (policy && policy.zero_dep_addon === false) {
+      return {
+        variant: 'missing',
+        text: `Parts depreciation reduced your payout by ${money(
+          payout.depreciation_inr,
+        )} because this policy doesn't include zero-dep cover.`,
+      }
+    }
+    if (policy && policy.zero_dep_addon && payout.zero_dep_available === false) {
+      return {
+        variant: 'exhausted',
+        text: 'Your zero-dep cover was already used on 2 claims this policy year, so normal depreciation applied.',
+      }
+    }
+    return null
+  })()
+  const reminderActive = renewalReminder?.status === 'ACTIVE'
+
   return (
     <div className={`breakdown ${compact ? 'breakdown-compact' : ''}`}>
       <div className="breakdown-row">
@@ -138,6 +171,32 @@ export function Breakdown({ payout, ncb, compact = false }) {
         <span>Estimated payout</span>
         <strong>{money(payout.estimated_payable_inr)}</strong>
       </div>
+      {zeroDepNote && (
+        <div className={`zero-dep-note ${zeroDepNote.variant}`}>
+          <Icon name="info" size={16} />
+          <div>
+            <p>{zeroDepNote.text}</p>
+            {zeroDepNote.variant === 'missing' && claimId && onRenewalReminder && (
+              <div className="zero-dep-action">
+                {reminderActive ? (
+                  <>
+                    <span className="reminder-set">
+                      <Icon name="check" size={14} /> Reminder set
+                    </span>
+                    <button type="button" className="linkish" onClick={() => onRenewalReminder(false)}>
+                      Dismiss
+                    </button>
+                  </>
+                ) : (
+                  <button type="button" className="button tiny soft" onClick={() => onRenewalReminder(true)}>
+                    Remind me to add zero-dep at renewal
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       {ncb?.advisory && (
         <div className="ncb-note">
           <Icon name="info" size={17} />
