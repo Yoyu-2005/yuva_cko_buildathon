@@ -207,10 +207,14 @@ def main():
     check("customer sees approval", body["status"] == "APPROVED" and body["approved_amount_inr"] == 6000)
     check("approval notification", any(n["template"] == "APPROVED" for n in body["notifications"]))
 
-    # --- allowlist guard ---------------------------------------------------
+    # --- extra documents are ignored, not rejected -------------------------
     bad_docs = dict(base_claim, documents_submitted=["RC", "DRIVING_LICENCE", "PHOTOS", "FIR"])
     status, body = call("/api/customer/preview", bad_docs, auth)
-    check("extra document rejected", status == 422, f"{status} {str(body)[:120]}")
+    check(
+        "extra document ignored",
+        status == 200 and "FIR" not in (body.get("missing_documents") or []),
+        f"{status} {str(body)[:160]}",
+    )
 
     # --- contract endpoints stay 200 ---------------------------------------
     contract_valid = dict(

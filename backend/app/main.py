@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -5,16 +7,37 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import config, db, seed, services
-from .db import policy_conn
+from . import config, db, seed, services, sla
+from .db import claims_conn, policy_conn
 from .routers import contract, customer, ops
+
+SLA_INTERVAL_SECONDS = 60 * 60
+
+
+async def _sla_scheduler():
+    """Run the SLA sweep every 60 minutes, starting 60 minutes after boot."""
+    await asyncio.sleep(SLA_INTERVAL_SECONDS)
+    while True:
+        try:
+            with claims_conn() as conn:
+                sla.run_sla(conn)
+        except Exception:
+            # A failed sweep must never take the API down.
+            pass
+        await asyncio.sleep(SLA_INTERVAL_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_schema()
     seed.ensure_seeded()
-    yield
+    task = asyncio.create_task(_sla_scheduler())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 app = FastAPI(title="ClaimDesk API", version="1.0.0", lifespan=lifespan)

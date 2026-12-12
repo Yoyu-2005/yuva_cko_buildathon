@@ -181,7 +181,7 @@ def compute_flags(ctx: ClaimContext) -> list[str]:
     start = _date(ctx.policy.get("start_date"))
     incident = _date(ctx.incident_date)
     reported = _date(ctx.reported_date)
-    if start and incident and (incident - start).days < EARLY_CLAIM_DAYS:
+    if start and incident and 0 <= (incident - start).days < EARLY_CLAIM_DAYS:
         flags.add("EARLY_CLAIM")
     if incident and reported and (reported - incident).days > LATE_INTIMATION_DAYS:
         flags.add("LATE_INTIMATION")
@@ -223,7 +223,7 @@ def _r5_why(flags: set[str]) -> str:
     return ", ".join(labels[f] for f in ("EARLY_CLAIM", "LATE_INTIMATION", "DUPLICATE_SUSPECTED") if f in flags)
 
 
-def decide(ctx: ClaimContext) -> Decision:
+def decide(ctx: ClaimContext, bypass_ncb: bool = False) -> Decision:
     flags = compute_flags(ctx)
     flag_set = set(flags)
 
@@ -268,7 +268,7 @@ def decide(ctx: ClaimContext) -> Decision:
             f"R5: {_r5_why(flag_set)}",
             ctx.payout,
         )
-    if ctx.ncb_stake > 0 and ctx.payout < ctx.ncb_stake:
+    if not bypass_ncb and ctx.gross > 0 and ctx.ncb_stake > 0 and ctx.payout < ctx.ncb_stake:
         return Decision(
             "R6",
             "CUSTOMER_CONFIRMATION_PENDING",

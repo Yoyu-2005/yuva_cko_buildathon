@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from .. import config, services
 from ..db import claims_conn, policy_conn
 from ..schemas import (
+    CustomerDecisionIn,
     DocDeclareIn,
     EstimateIn,
     FileClaimIn,
@@ -165,7 +166,7 @@ def file_claim(body: FileClaimIn, policy_no: str = Depends(require_customer)):
                 "reason_text": intake["reason_text"],
             }
         claim = services.persist_claim(conn, policy, result["payload"], result["evaluation"])
-    return {"blocked": False, "claim": claim}
+    return {"blocked": False, "claim": services.customer_claim_view(claim)}
 
 
 @router.post("/intake")
@@ -195,9 +196,7 @@ def claim_detail(claim_id: str, policy_no: str = Depends(require_customer)):
     with claims_conn() as conn:
         _claim_or_404(conn, policy_no, claim_id)
         detail = services.claim_detail(conn, claim_id)
-    for key in ("flags", "bucket", "duplicate_of"):
-        detail.pop(key, None)
-    return detail
+    return services.customer_claim_view(detail)
 
 
 @router.post("/claims/{claim_id}/documents")
@@ -208,7 +207,22 @@ def declare_document(claim_id: str, body: DocDeclareIn, policy_no: str = Depends
             detail = services.declare_document(conn, claim_id, body.doc_type, actor="customer")
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return detail
+    return services.customer_claim_view(detail)
+
+
+@router.post("/claims/{claim_id}/decision")
+def customer_decision(
+    claim_id: str,
+    body: CustomerDecisionIn,
+    policy_no: str = Depends(require_customer),
+):
+    with claims_conn() as conn:
+        _claim_or_404(conn, policy_no, claim_id)
+        try:
+            detail = services.customer_decision(conn, claim_id, body.choice, actor="customer")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return services.customer_claim_view(detail)
 
 
 @router.post("/claims/{claim_id}/documents/upload")
@@ -250,7 +264,7 @@ async def upload_document(
         except ValueError as exc:
             target.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return detail
+    return services.customer_claim_view(detail)
 
 
 @router.post("/claims/{claim_id}/estimate")
@@ -263,7 +277,7 @@ def customer_estimate(claim_id: str, body: EstimateIn, policy_no: str = Depends(
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return detail
+    return services.customer_claim_view(detail)
 
 
 @router.get("/claims/{claim_id}/messages")
@@ -293,7 +307,7 @@ def withdraw_claim(claim_id: str, policy_no: str = Depends(require_customer)):
             detail = services.withdraw_claim(conn, claim_id, actor="customer")
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return detail
+    return services.customer_claim_view(detail)
 
 
 @router.post("/claims/{claim_id}/renewal-reminder")

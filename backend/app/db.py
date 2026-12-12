@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS claims (
     decision_rule TEXT,
     decision_reason TEXT,
     flags_json TEXT NOT NULL DEFAULT '[]',
+    customer_choice TEXT,
     missing_documents_json TEXT NOT NULL DEFAULT '[]',
     payout_json TEXT,
     policy_snapshot_json TEXT NOT NULL,
@@ -199,3 +200,4 @@ def init_schema():
         conn.executescript(SCHEMA_CLAIMS)
         _ensure_column(conn, "claims", "last_customer_activity_at", "last_customer_activity_at TEXT")
         _ensure_column(conn, "claims", "flags_json", "flags_json TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "claims", "customer_choice", "customer_choice TEXT")

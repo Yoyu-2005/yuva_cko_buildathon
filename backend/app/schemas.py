@@ -112,5 +112,9 @@ class MessageIn(BaseModel):
     body: str
 
 
+class CustomerDecisionIn(BaseModel):
+    choice: Literal["PROCEED", "KEEP_BONUS"]
+
+
 class RenewalReminderIn(BaseModel):
     opt_in: bool = True

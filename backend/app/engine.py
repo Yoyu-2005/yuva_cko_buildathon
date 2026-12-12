@@ -172,7 +172,7 @@ def ncb_summary(policy: dict, payable: int) -> dict:
     return {
         "percent": percent,
         "at_stake_inr": stake,
-        "advisory": stake > 0 and int(payable) < stake,
+        "advisory": stake > 0 and int(payable) > 0 and int(payable) < stake,
     }
 
 

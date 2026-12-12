@@ -2,6 +2,7 @@ import json
 import re
 import uuid
 from datetime import date, datetime, timedelta
+from urllib.parse import quote
 
 from . import config, engine, triage
 
@@ -162,6 +163,7 @@ def claim_summary(row) -> dict:
         "unread_messages": 0,
         "estimated_payable_inr": row["estimated_payable_inr"],
         "approved_amount_inr": row["approved_amount_inr"],
+        "gross_estimate_inr": row["gross_estimate_inr"],
         "missing_documents": _parse_json(row["missing_documents_json"], []),
         "holder_first_name": snap.get("holder_first_name"),
         "city": snap.get("city"),
@@ -174,29 +176,208 @@ def claim_summary(row) -> dict:
     }
 
 
+def _friendly_date(value) -> str:
+    try:
+        return datetime.fromisoformat(str(value)[:19]).strftime("%d %b")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _deadline(claim: dict, days: int) -> str:
+    anchor = claim.get("status_updated_at") or claim.get("created_at")
+    try:
+        return (datetime.fromisoformat(str(anchor)[:19]) + timedelta(days=days)).strftime("%d %b")
+    except (TypeError, ValueError):
+        return ""
+
+
 def next_step(claim: dict) -> str:
     status = claim["status"]
-    payable = claim.get("estimated_payable_inr") or 0
+    payable = int(claim.get("estimated_payable_inr") or 0)
+    garage = (claim.get("garage") or {}).get("name")
     if status == "DOCS_PENDING":
         missing = claim.get("missing_documents") or []
         labels = [config.DOC_LABELS.get(d, d) for d in missing]
-        return "We still need: " + ", ".join(labels) if labels else "We still need a few documents."
+        text = ("We still need: " + ", ".join(labels)) if labels else "We still need a few documents"
+        when = _deadline(claim, 15)
+        return text + (f". Add them by {when} to keep your claim moving." if when else ".")
     if status in ("SUBMITTED", "MANUAL_REVIEW", "SENIOR_REVIEW", "REJECT_RECOMMENDED"):
-        return "Your claim is with our claims team. No action is needed right now."
+        when = _deadline(claim, 2)
+        return "A claims specialist is checking your claim." + (
+            f" We'll update you by {when}." if when else " We'll update you as soon as there's news."
+        )
     if status == "CUSTOMER_CONFIRMATION_PENDING":
-        return "Choose whether to go ahead, or keep your no-claim bonus."
+        return (
+            "Your payout is lower than the no-claim bonus you'd give up. Choose whether to go ahead "
+            "or keep your bonus — we'll hold your claim until you decide."
+        )
     if status in ("FAST_TRACK_APPROVED", "APPROVED"):
-        return f"Approved for ₹{payable:,}. Payment is processed after settlement."
+        text = f"Approved for ₹{payable:,}."
+        if claim.get("claim_type") != "theft" and garage:
+            text += f" Get your car repaired at {garage}."
+        return text + " We'll settle the payment within 2 working days after the repair invoice."
     if status == "SETTLED":
         amount = claim.get("approved_amount_inr") or payable
         return f"Settled. ₹{amount:,} has been processed."
     if status == "REJECTED":
-        return "This claim was not approved. Contact support if you think this is wrong."
+        return "This claim isn't covered. We've explained why below, and our team can talk it through with you."
     if status == "AUTO_CLOSED":
-        return "This claim was closed because documents were not received. You can contact support."
+        return "This claim was closed because the documents didn't arrive in time. Contact us and we can reopen the conversation."
     if status == "WITHDRAWN":
         return "You withdrew this claim. No payout was made and your no-claim bonus is unaffected."
     return "We're processing your claim."
+
+
+def document_url(storage_path) -> str | None:
+    if not storage_path:
+        return None
+    rel = str(storage_path).replace("\\", "/")
+    return "/uploads/" + quote(rel, safe="/")
+
+
+def _plain_doc_list(codes) -> str:
+    labels = []
+    for code in codes or []:
+        label = config.DOC_LABELS.get(code, code)
+        labels.append(label[0].lower() + label[1:] if label else label)
+    if not labels:
+        return ""
+    if len(labels) == 1:
+        return labels[0]
+    return ", ".join(labels[:-1]) + " and " + labels[-1]
+
+
+def notification_text(template: str, payload: dict | None = None) -> str:
+    """Turn a stored notification into a plain sentence the customer can read."""
+    payload = payload or {}
+    if template == "ACK":
+        return "We've got your claim"
+    if template == "DOCS_MISSING":
+        docs = _plain_doc_list(payload.get("missing_documents"))
+        return f"We still need your {docs}" if docs else "We still need a few documents"
+    if template == "APPROVED":
+        return f"Approved: ₹{int(payload.get('amount_inr') or 0):,}"
+    if template == "SETTLED":
+        return f"Settled: ₹{int(payload.get('amount_inr') or 0):,} has been paid"
+    if template == "REJECTED":
+        note = str(payload.get("note") or "").strip()
+        return f"Not covered: {note}" if note else "This claim isn't covered — contact us and we'll explain"
+    if template == "NCB_ADVISORY":
+        amount = int(payload.get("amount_inr") or 0)
+        stake = int(payload.get("ncb_at_stake_inr") or 0)
+        return (
+            f"Your payout of ₹{amount:,} is lower than your ₹{stake:,} no-claim bonus — "
+            "choose whether to go ahead"
+        )
+    if template == "REMINDER":
+        docs = _plain_doc_list(payload.get("missing_documents"))
+        return f"Reminder: we still need your {docs}" if docs else "Reminder: we still need your documents"
+    if template == "STATUS_UPDATED":
+        label = config.STATUS_LABELS.get(payload.get("status"), "a new stage")
+        return f"Your claim moved to {label.lower()}"
+    if template == "AUTO_CLOSED":
+        return "Closed because we didn't receive the documents in time"
+    if template == "RENEWAL_REMINDER_SET":
+        return "We'll remind you to add zero-dep cover before your renewal"
+    return "Your claim was updated"
+
+
+CUSTOMER_STATUS_MAP = {"REJECT_RECOMMENDED": "MANUAL_REVIEW"}
+
+# Only system-written, customer-facing audit notes are exposed. Ops notes on
+# other events stay private.
+CUSTOMER_VISIBLE_AUDIT_NOTES = {"CLAIM_WITHDRAWN"}
+
+CUSTOMER_AUDIT_ACTIONS = {
+    "CLAIM_FILED",
+    "STATUS_CHANGED",
+    "DOCUMENT_ADDED",
+    "ESTIMATE_UPDATED",
+    "MESSAGE_SENT",
+    "CLAIM_WITHDRAWN",
+    "REMINDER_SENT",
+    "RENEWAL_REMINDER_SET",
+    "RENEWAL_REMINDER_DISMISSED",
+}
+
+CUSTOMER_HIDDEN_FIELDS = (
+    "flags",
+    "bucket",
+    "duplicate_of",
+    "decision_rule",
+    "decision_reason",
+    "engine_version",
+    "channel",
+    "allowed_transitions",
+    "queue_reason",
+    "overdue",
+    "open",
+)
+
+
+def customer_summary_view(item: dict) -> dict:
+    data = dict(item)
+    data["status"] = CUSTOMER_STATUS_MAP.get(data.get("status"), data.get("status"))
+    for key in ("channel", "unread_messages", "new_activity", *CUSTOMER_HIDDEN_FIELDS):
+        data.pop(key, None)
+    return data
+
+
+def customer_claim_view(claim: dict) -> dict:
+    """Strip every ops-only field and note before a customer sees a claim."""
+    original_status = claim.get("status")
+    data = dict(claim)
+    data["status"] = CUSTOMER_STATUS_MAP.get(original_status, original_status)
+    for key in CUSTOMER_HIDDEN_FIELDS:
+        data.pop(key, None)
+
+    if data["status"] != original_status:
+        data["next_step"] = next_step({**claim, "status": data["status"]})
+
+    ncb = data.get("ncb")
+    payout = data.get("payout") or {}
+    if ncb:
+        data["ncb"] = {
+            **ncb,
+            "advisory": bool(ncb.get("advisory")) and int(payout.get("gross_estimate_inr") or 0) > 0,
+        }
+
+    customer_notifications = [
+        item for item in claim.get("notifications", []) if item.get("audience") == "customer"
+    ]
+    customer_notifications.sort(
+        key=lambda item: (str(item.get("created_at") or ""), int(item.get("id") or 0)),
+        reverse=True,
+    )
+    data["notifications"] = customer_notifications
+
+    timeline = []
+    for event in claim.get("audit", []):
+        action = event.get("action")
+        if action not in CUSTOMER_AUDIT_ACTIONS:
+            continue
+        to_status = event.get("to_status")
+        from_status = event.get("from_status")
+        timeline.append(
+            {
+                "id": event.get("id"),
+                "action": action,
+                "from_status": CUSTOMER_STATUS_MAP.get(from_status, from_status),
+                "to_status": CUSTOMER_STATUS_MAP.get(to_status, to_status),
+                "note": event.get("note") if action in CUSTOMER_VISIBLE_AUDIT_NOTES else None,
+                "created_at": event.get("created_at"),
+            }
+        )
+    data["audit"] = timeline
+
+    rejection_reason = None
+    if original_status == "REJECTED":
+        for item in reversed(claim.get("notifications", [])):
+            if item.get("template") == "REJECTED":
+                rejection_reason = (item.get("payload") or {}).get("note") or None
+                break
+    data["rejection_reason"] = rejection_reason
+    return data
 
 
 def claim_detail(conn, claim_id: str) -> dict | None:
@@ -232,6 +413,7 @@ def claim_detail(conn, claim_id: str) -> dict | None:
             "size": doc["size"],
             "uploaded_at": doc["uploaded_at"],
             "has_file": bool(doc["file_name"]),
+            "url": document_url(doc["storage_path"]),
         }
         for doc in conn.execute(
             "SELECT * FROM claim_documents WHERE claim_id=? ORDER BY doc_type", (claim_id,)
@@ -260,9 +442,11 @@ def claim_detail(conn, claim_id: str) -> dict | None:
     ]
     data["notifications"] = [
         {
+            "id": n["id"],
             "template": n["template"],
             "audience": n["audience"],
             "payload": _parse_json(n["payload_json"], {}),
+            "text": notification_text(n["template"], _parse_json(n["payload_json"], {})),
             "created_at": n["created_at"],
         }
         for n in conn.execute(
@@ -281,6 +465,7 @@ def claim_detail(conn, claim_id: str) -> dict | None:
         (row["policy_no"],),
     ).fetchone()
     data["renewal_reminder"] = dict(reminder) if reminder else None
+    data["customer_choice"] = row["customer_choice"]
     data["claim_type_label"] = config.CLAIM_TYPE_LABELS.get(data["claim_type"], data["claim_type"])
     return data
 
@@ -326,12 +511,10 @@ def validate_payload(payload: dict, require_garage: bool = True) -> dict:
         declarations[key] = bool(declarations.get(key, key == "driver_had_valid_licence"))
 
     required = engine.required_documents(claim_type)
-    submitted = engine.normalise_documents(payload.get("documents_submitted") or [])
-    extra = [doc for doc in submitted if doc not in required]
-    if extra:
-        raise ValueError(
-            "These documents are not required for this claim type: " + ", ".join(extra)
-        )
+    submitted_all = engine.normalise_documents(payload.get("documents_submitted") or [])
+    # Ingress ignores documents that are not required for this claim type,
+    # rather than rejecting the whole claim.
+    submitted = [doc for doc in submitted_all if doc in required]
 
     estimate = normalise_estimate(payload.get("estimate") or [], claim_type)
 
@@ -533,7 +716,7 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
     return claim_detail(conn, claim_id)
 
 
-def recompute_claim(conn, claim_id: str, actor: str = "system") -> dict | None:
+def recompute_claim(conn, claim_id: str, actor: str = "system", force: bool = False) -> dict | None:
     row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
     if not row:
         return None
@@ -577,10 +760,10 @@ def recompute_claim(conn, claim_id: str, actor: str = "system") -> dict | None:
         claim_id=claim_id,
         garage_network=garage_network,
     )
-    decision = triage.decide(ctx)
+    decision = triage.decide(ctx, bypass_ncb=(row["customer_choice"] == "PROCEED"))
 
     old_status = row["status"]
-    auto_triage = old_status in ("SUBMITTED", "DOCS_PENDING")
+    auto_triage = force or old_status in ("SUBMITTED", "DOCS_PENDING")
     new_status = decision.status if auto_triage else old_status
     new_rule = decision.rule if auto_triage else row["decision_rule"]
     new_reason = decision.reason if auto_triage else row["decision_reason"]
@@ -617,6 +800,8 @@ def recompute_claim(conn, claim_id: str, actor: str = "system") -> dict | None:
     if new_status != old_status:
         if old_status == "DOCS_PENDING" and new_status != "DOCS_PENDING":
             note = f"R3 cleared → re-triaged → {decision.rule}"
+        elif force:
+            note = f"Customer chose to go ahead → re-triaged → {decision.rule}"
         else:
             note = f"Re-triaged → {decision.rule}"
         add_audit(conn, claim_id, actor, "STATUS_CHANGED", old_status, new_status, note)
@@ -696,6 +881,8 @@ def set_estimate(conn, claim_id: str, lines, actor: str = "customer") -> dict | 
         return None
     if row["status"] in config.TERMINAL_STATUSES:
         raise ValueError("This claim is closed; the estimate can no longer change.")
+    if actor == "customer" and row["status"] in config.APPROVED_STATUSES:
+        raise ValueError("This claim has already been approved, so the estimate can't change now.")
     cleaned = normalise_estimate(lines, row["claim_type"])
     conn.execute("DELETE FROM claim_estimates WHERE claim_id=?", (claim_id,))
     for index, line in enumerate(cleaned):
@@ -743,16 +930,25 @@ def update_status(conn, claim_id: str, new_status: str, note: str | None = None,
             f"Cannot move a claim from {config.STATUS_LABELS.get(row['status'], row['status'])} "
             f"to {config.STATUS_LABELS.get(new_status, new_status)}."
         )
-    if row["status"] == "REJECT_RECOMMENDED" and new_status == "REJECTED" and not str(note or "").strip():
-        raise ValueError("Add a note explaining the rejection; the customer will see it.")
+    note_text = str(note or "").strip()
+    if new_status == "REJECTED" and not note_text:
+        raise ValueError("Add a reason for the rejection; the customer will see it.")
     updated = now_iso()
+    estimated = int(row["estimated_payable_inr"] or 0)
     amount = approved_amount_inr
-    if new_status in ("APPROVED", "FAST_TRACK_APPROVED") and amount is None:
-        amount = row["estimated_payable_inr"]
-    elif new_status == "SETTLED" and amount is None:
-        amount = row["approved_amount_inr"]
+    if new_status in ("APPROVED", "FAST_TRACK_APPROVED", "SETTLED"):
         if amount is None:
-            amount = row["estimated_payable_inr"]
+            if new_status == "SETTLED":
+                amount = row["approved_amount_inr"] if row["approved_amount_inr"] is not None else estimated
+            else:
+                amount = estimated
+        amount = int(amount)
+        if amount < 0:
+            raise ValueError("The amount can't be negative.")
+        if amount > estimated:
+            raise ValueError(
+                f"The amount can't be more than the estimated payout of ₹{estimated:,}."
+            )
     conn.execute(
         "UPDATE claims SET status=?, status_updated_at=?, approved_amount_inr=? WHERE claim_id=?",
         (new_status, updated, amount, claim_id),
@@ -830,6 +1026,44 @@ def withdraw_claim(conn, claim_id: str, actor: str = "customer") -> dict | None:
     )
     add_audit(conn, claim_id, actor, "CLAIM_WITHDRAWN", row["status"], "WITHDRAWN", note)
     return claim_detail(conn, claim_id)
+
+
+def customer_decision(conn, claim_id: str, choice: str, actor: str = "customer") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    if row["status"] != "CUSTOMER_CONFIRMATION_PENDING":
+        raise ValueError("This claim isn't waiting on a decision.")
+    choice = str(choice or "").upper()
+    if choice not in ("PROCEED", "KEEP_BONUS"):
+        raise ValueError("Choose whether to go ahead or keep your no-claim bonus.")
+    updated = now_iso()
+
+    if choice == "KEEP_BONUS":
+        policy = _parse_json(row["policy_snapshot_json"], {})
+        payable = int(row["estimated_payable_inr"] or 0)
+        ncb = engine.ncb_summary(policy, payable)
+        conn.execute(
+            "UPDATE claims SET status=?, status_updated_at=?, last_customer_activity_at=? WHERE claim_id=?",
+            ("WITHDRAWN", updated, updated, claim_id),
+        )
+        add_audit(
+            conn,
+            claim_id,
+            actor,
+            "CLAIM_WITHDRAWN",
+            row["status"],
+            "WITHDRAWN",
+            f"Customer kept the no-claim bonus of ₹{ncb['at_stake_inr']:,} and withdrew the claim.",
+            created_at=updated,
+        )
+        return claim_detail(conn, claim_id)
+
+    conn.execute(
+        "UPDATE claims SET customer_choice=?, last_customer_activity_at=? WHERE claim_id=?",
+        ("PROCEED", updated, claim_id),
+    )
+    return recompute_claim(conn, claim_id, actor=actor, force=True)
 
 
 def list_messages(conn, claim_id: str, side: str) -> list[dict]:
@@ -986,7 +1220,66 @@ def list_customer_claims(conn, policy_no: str) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM claims WHERE policy_no=? ORDER BY created_at DESC", (policy_no,)
     ).fetchall()
-    return [claim_summary(row) for row in rows]
+    return [customer_summary_view(claim_summary(row)) for row in rows]
+
+
+def _days_late(item: dict) -> int:
+    try:
+        incident = date.fromisoformat(str(item["incident_date"])[:10])
+        reported = date.fromisoformat(str(item["reported_at"])[:10])
+    except (TypeError, ValueError):
+        return 0
+    return max(0, (reported - incident).days)
+
+
+def _hours_since(value) -> float | None:
+    try:
+        anchor = datetime.fromisoformat(str(value)[:19])
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, (datetime.now() - anchor).total_seconds() / 3600)
+
+
+def queue_reason(item: dict) -> str:
+    status = item["status"]
+    if status in config.TERMINAL_STATUSES:
+        return ""
+    if status == "DOCS_PENDING":
+        count = len(item.get("missing_documents") or [])
+        return f"Waiting on {count} document" + ("" if count == 1 else "s")
+    if status == "CUSTOMER_CONFIRMATION_PENDING":
+        return "Waiting on the customer's decision"
+    if status in ("FAST_TRACK_APPROVED", "APPROVED"):
+        return "Approved — ready to settle"
+    if status == "REJECT_RECOMMENDED":
+        return "Coverage concern — confirm the decision"
+    flags = set(item.get("flags") or [])
+    days = _days_late(item)
+    if "LATE_INTIMATION" in flags and days > 0:
+        return f"Reported {days} days late"
+    if "DUPLICATE_SUSPECTED" in flags:
+        return "Possible duplicate claim"
+    if "TOTAL_LOSS_CANDIDATE" in flags:
+        return "Possible total loss"
+    if "HIGH_VALUE" in flags:
+        return "High-value payout needs sign-off"
+    if "EARLY_CLAIM" in flags:
+        return "Claim came soon after cover started"
+    return "Ready for a decision"
+
+
+def is_overdue(item: dict) -> bool:
+    status = item["status"]
+    if status == "DOCS_PENDING":
+        hours = _hours_since(item.get("last_reminder_at") or item.get("status_updated_at"))
+        return hours is not None and hours >= 72
+    if status in ("MANUAL_REVIEW", "SENIOR_REVIEW", "SUBMITTED"):
+        hours = _hours_since(item.get("status_updated_at"))
+        return hours is not None and hours >= 48
+    if status == "CUSTOMER_CONFIRMATION_PENDING":
+        hours = _hours_since(item.get("status_updated_at"))
+        return hours is not None and hours >= 24 * 7
+    return False
 
 
 def ops_summaries(conn) -> list[dict]:
@@ -1007,17 +1300,25 @@ def ops_summaries(conn) -> list[dict]:
             conn, row["policy_no"], row["incident_date"], row["claim_id"]
         )
         item["unread_messages"] = unread.get(item["claim_id"], 0)
+        item["open"] = item["status"] not in config.TERMINAL_STATUSES
+        item["queue_reason"] = queue_reason(item)
+        item["overdue"] = is_overdue(item)
         items.append(item)
     return items
 
 
 def ops_bucket_counts(summaries: list[dict]) -> dict:
-    return triage.bucket_counts(summaries)
+    counts = triage.bucket_counts(summaries)
+    counts["OPEN"] = sum(1 for item in summaries if item.get("open"))
+    counts["OVERDUE"] = sum(1 for item in summaries if item.get("overdue"))
+    return counts
 
 
 def filter_claims(summaries: list[dict], *, bucket=None, status=None, claim_type=None, city=None, garage_id=None, q=None, sort="newest") -> list[dict]:
     items = summaries
-    if bucket and bucket != "ALL":
+    if bucket == "OPEN":
+        items = [c for c in items if c.get("open")]
+    elif bucket and bucket != "ALL":
         items = [c for c in items if c.get("bucket") == bucket]
     if status and status != "ALL":
         items = [c for c in items if c["status"] == status]
@@ -1039,6 +1340,11 @@ def filter_claims(summaries: list[dict], *, bucket=None, status=None, claim_type
         ]
     if sort == "oldest":
         items = sorted(items, key=lambda c: c["created_at"])
+    elif sort == "overdue":
+        items = sorted(
+            items,
+            key=lambda c: (0 if c.get("overdue") else 1, c["status_updated_at"]),
+        )
     elif sort == "payout_desc":
         items = sorted(items, key=lambda c: c.get("estimated_payable_inr") or 0, reverse=True)
     elif sort == "payout_asc":

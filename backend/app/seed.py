@@ -94,7 +94,7 @@ def reset_claims(conn):
         elif evaluation["missing_documents"]:
             rule = "B1"
         else:
-            rule = "SEED"
+            rule = "IMPORTED"
 
         status = claim["status"]
         status_updated_at = claim.get("status_updated_at") or claim.get("reported_at")
@@ -132,7 +132,7 @@ def reset_claims(conn):
                 1 if payout["zero_dep_applied"] else 0,
                 rule,
                 "Historical claim imported from seed data."
-                if rule == "SEED"
+                if rule == "IMPORTED"
                 else blue_reason(got, missing),
                 json.dumps([]),
                 json.dumps(missing),
@@ -157,7 +157,7 @@ def reset_claims(conn):
         conn.execute(
             "INSERT INTO audit_events (claim_id, actor, action, from_status, to_status, note, created_at)"
             " VALUES (?,?,?,?,?,?,?)",
-            (claim["claim_id"], "system", "SEEDED", None, status, "Historical claim imported.", status_updated_at),
+            (claim["claim_id"], "system", "CLAIM_IMPORTED", None, status, "Historical claim imported.", status_updated_at),
         )
 
     # Seeded claims keep their historical status, timestamps and zero
