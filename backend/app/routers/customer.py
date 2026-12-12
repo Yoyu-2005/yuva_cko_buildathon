@@ -194,7 +194,10 @@ def my_claims(policy_no: str = Depends(require_customer)):
 def claim_detail(claim_id: str, policy_no: str = Depends(require_customer)):
     with claims_conn() as conn:
         _claim_or_404(conn, policy_no, claim_id)
-        return services.claim_detail(conn, claim_id)
+        detail = services.claim_detail(conn, claim_id)
+    for key in ("flags", "bucket", "duplicate_of"):
+        detail.pop(key, None)
+    return detail
 
 
 @router.post("/claims/{claim_id}/documents")

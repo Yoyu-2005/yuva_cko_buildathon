@@ -27,6 +27,7 @@ def summary():
         intakes = services.list_intakes(conn)
     return {
         "counts": counts,
+        "buckets": services.ops_bucket_counts(items),
         "total": len(items),
         "needs_action": counts.get("DOCS_PENDING", 0) + counts.get("SUBMITTED", 0),
         "intake_new": sum(1 for i in intakes if i["ops_state"] == "NEW"),
@@ -36,6 +37,7 @@ def summary():
 
 @router.get("/claims")
 def list_claims(
+    bucket: str | None = None,
     status: str | None = None,
     claim_type: str | None = None,
     city: str | None = None,
@@ -46,8 +48,10 @@ def list_claims(
     with claims_conn() as conn:
         items = services.ops_summaries(conn)
         counts = services.ops_counts(items)
+        buckets = services.ops_bucket_counts(items)
     filtered = services.filter_claims(
         items,
+        bucket=bucket,
         status=status,
         claim_type=claim_type,
         city=city,
@@ -55,7 +59,13 @@ def list_claims(
         q=q,
         sort=sort,
     )
-    return {"items": filtered, "counts": counts, "total": len(filtered)}
+    return {
+        "items": filtered,
+        "counts": counts,
+        "buckets": buckets,
+        "bucket_counts": buckets,
+        "total": len(filtered),
+    }
 
 
 @router.get("/claims/{claim_id}")
@@ -78,6 +88,18 @@ def update_claim(claim_id: str, body: OpsStatusIn):
                 note=body.note,
                 approved_amount_inr=body.approved_amount_inr,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not detail:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    return detail
+
+
+@router.post("/claims/{claim_id}/nudge")
+def nudge_claim(claim_id: str):
+    with claims_conn() as conn:
+        try:
+            detail = services.nudge_customer(conn, claim_id, actor="ops")
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not detail:

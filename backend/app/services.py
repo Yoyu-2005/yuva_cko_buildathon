@@ -3,7 +3,7 @@ import re
 import uuid
 from datetime import date, datetime, timedelta
 
-from . import config, engine
+from . import config, engine, triage
 
 APPROVED_SQL = "(" + ",".join("?" for _ in config.APPROVED_STATUSES) + ")"
 
@@ -218,6 +218,11 @@ def claim_detail(conn, claim_id: str) -> dict | None:
     data["last_reminder_at"] = row["last_reminder_at"]
     data["decision_rule"] = row["decision_rule"]
     data["decision_reason"] = row["decision_reason"]
+    data["flags"] = _parse_json(row["flags_json"], [])
+    data["bucket"] = triage.bucket_for(data)
+    data["duplicate_of"] = triage.duplicate_claim_id(
+        conn, row["policy_no"], row["incident_date"], claim_id
+    )
     data["engine_version"] = row["engine_version"]
     data["documents"] = [
         {
@@ -349,7 +354,11 @@ def validate_payload(payload: dict, require_garage: bool = True) -> dict:
             raise ValueError("Garage address must be 300 characters or fewer.")
         custom_garage = {"name": name, "address": address or None, "phone": phone or None}
     elif garage_id and not lookup_garage(garage_id):
-        raise ValueError("That garage could not be found.")
+        if require_garage:
+            raise ValueError("That garage could not be found.")
+        # Contract ingress is lenient: unknown garages are out-of-network, so
+        # the claim still triages but R7 can never fast-track it.
+        garage_id = None
 
     if require_garage and claim_type != "theft" and not garage_id and not custom_garage:
         raise ValueError("Choose a garage, or tell us where you plan to repair the car.")
@@ -409,30 +418,36 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
     if len(claim_id) > 40:
         raise ValueError("Claim reference is too long.")
     claim_id = claim_id.upper()
+    for table in ("notifications", "audit_events", "claim_documents", "claim_estimates"):
+        conn.execute(f"DELETE FROM {table} WHERE claim_id=?", (claim_id,))
     conn.execute("DELETE FROM claims WHERE claim_id=?", (claim_id,))
 
-    status = status_for(evaluation)
     garage_snap = cleaned_garage_snapshot(cleaned)
+    garage_network = bool(garage_snap.get("network")) if garage_snap else None
+    ctx = triage.build_context(
+        conn,
+        policy,
+        cleaned["claim_type"],
+        cleaned["incident_date"],
+        cleaned.get("reported_at"),
+        evaluation,
+        claim_id=claim_id,
+        garage_network=garage_network,
+    )
+    decision = triage.decide(ctx)
+    status = decision.status
     created = now_iso()
-    payout = evaluation["payout"]
-
-    if evaluation["coverage"]["active_on_incident"] is False:
-        rule, reason = "M-7", "Policy was not active on the incident date."
-    elif evaluation["coverage"]["exclusions"]:
-        rule, reason = "M-6", "; ".join(evaluation["coverage"]["reasons"])
-    elif evaluation["missing_documents"]:
-        rule = "B1"
-        reason = "Waiting for: " + ", ".join(evaluation["missing_documents"])
-    else:
-        rule, reason = "L1", "Documents complete; submitted for ops review."
+    payout = dict(evaluation["payout"])
+    payout["estimated_payable_inr"] = decision.payout
+    approved_amount = decision.payout if status == "FAST_TRACK_APPROVED" else None
 
     conn.execute(
         """INSERT INTO claims (claim_id, policy_no, claim_type, incident_date, reported_at, garage_id,
             description, declarations_json, status, status_updated_at, created_at, last_customer_activity_at,
             reminders_sent, last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
-            depreciation_inr, zero_dep_applied, decision_rule, decision_reason, missing_documents_json,
-            payout_json, policy_snapshot_json, garage_snapshot_json, channel, engine_version)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            depreciation_inr, zero_dep_applied, decision_rule, decision_reason, flags_json,
+            missing_documents_json, payout_json, policy_snapshot_json, garage_snapshot_json, channel, engine_version)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             claim_id,
             policy["policy_no"],
@@ -448,14 +463,15 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
             created,
             0,
             None,
-            None,
+            approved_amount,
             payout["estimated_payable_inr"],
             payout["gross_estimate_inr"],
             payout["depreciation_inr"],
             1 if payout["zero_dep_applied"] else 0,
-            rule,
-            reason,
-            json.dumps(evaluation["missing_documents"]),
+            decision.rule,
+            decision.reason,
+            json.dumps(decision.flags),
+            json.dumps(ctx.missing),
             json.dumps(payout),
             json.dumps(policy_snapshot(policy)),
             json.dumps(garage_snap) if garage_snap else None,
@@ -483,10 +499,37 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
             claim_id,
             "customer",
             "DOCS_MISSING",
-            {"missing_documents": evaluation["missing_documents"]},
+            {"missing_documents": ctx.missing},
+        )
+    elif status == "FAST_TRACK_APPROVED":
+        add_notification(
+            conn,
+            claim_id,
+            "customer",
+            "APPROVED",
+            {"amount_inr": decision.payout},
+        )
+    elif status == "CUSTOMER_CONFIRMATION_PENDING":
+        add_notification(
+            conn,
+            claim_id,
+            "customer",
+            "NCB_ADVISORY",
+            {
+                "amount_inr": decision.payout,
+                "ncb_at_stake_inr": evaluation["ncb"]["at_stake_inr"],
+            },
         )
 
-    add_audit(conn, claim_id, "customer" if channel == "customer" else "api", "CLAIM_FILED", None, status, reason)
+    add_audit(
+        conn,
+        claim_id,
+        "customer" if channel == "customer" else "api",
+        "CLAIM_FILED",
+        None,
+        status,
+        decision.reason,
+    )
     return claim_detail(conn, claim_id)
 
 
@@ -522,44 +565,82 @@ def recompute_claim(conn, claim_id: str, actor: str = "system") -> dict | None:
         },
     )
 
-    old_status = row["status"]
-    new_status = old_status
-    if old_status in ("SUBMITTED", "DOCS_PENDING"):
-        new_status = "DOCS_PENDING" if evaluation["missing_documents"] else "SUBMITTED"
+    garage = _parse_json(row["garage_snapshot_json"], None)
+    garage_network = bool(garage.get("network")) if garage else None
+    ctx = triage.build_context(
+        conn,
+        policy,
+        row["claim_type"],
+        row["incident_date"],
+        row["reported_at"],
+        evaluation,
+        claim_id=claim_id,
+        garage_network=garage_network,
+    )
+    decision = triage.decide(ctx)
 
-    payout = evaluation["payout"]
+    old_status = row["status"]
+    auto_triage = old_status in ("SUBMITTED", "DOCS_PENDING")
+    new_status = decision.status if auto_triage else old_status
+    new_rule = decision.rule if auto_triage else row["decision_rule"]
+    new_reason = decision.reason if auto_triage else row["decision_reason"]
+
+    payout = dict(evaluation["payout"])
+    payout["estimated_payable_inr"] = decision.payout
     updated = now_iso()
+    approved_amount = (
+        decision.payout
+        if new_status == "FAST_TRACK_APPROVED" and old_status != "FAST_TRACK_APPROVED"
+        else None
+    )
     conn.execute(
-        """UPDATE claims SET status=?, status_updated_at=?, estimated_payable_inr=?, gross_estimate_inr=?,
-           depreciation_inr=?, zero_dep_applied=?, missing_documents_json=?, payout_json=?,
-           decision_reason=? WHERE claim_id=?""",
+        """UPDATE claims SET status=?, status_updated_at=?, approved_amount_inr=COALESCE(?, approved_amount_inr),
+           estimated_payable_inr=?, gross_estimate_inr=?, depreciation_inr=?, zero_dep_applied=?,
+           missing_documents_json=?, payout_json=?, flags_json=?, decision_rule=?, decision_reason=?
+           WHERE claim_id=?""",
         (
             new_status,
             updated if new_status != old_status else row["status_updated_at"],
+            approved_amount,
             payout["estimated_payable_inr"],
             payout["gross_estimate_inr"],
             payout["depreciation_inr"],
             1 if payout["zero_dep_applied"] else 0,
-            json.dumps(evaluation["missing_documents"]),
+            json.dumps(ctx.missing),
             json.dumps(payout),
-            (
-                "Waiting for: " + ", ".join(evaluation["missing_documents"])
-                if evaluation["missing_documents"]
-                else "Documents complete; submitted for ops review."
-            ),
+            json.dumps(decision.flags),
+            new_rule,
+            new_reason,
             claim_id,
         ),
     )
     if new_status != old_status:
-        add_audit(
-            conn,
-            claim_id,
-            actor,
-            "STATUS_CHANGED",
-            old_status,
-            new_status,
-            "Documents complete" if new_status == "SUBMITTED" else "Documents now missing",
-        )
+        if old_status == "DOCS_PENDING" and new_status != "DOCS_PENDING":
+            note = f"R3 cleared → re-triaged → {decision.rule}"
+        else:
+            note = f"Re-triaged → {decision.rule}"
+        add_audit(conn, claim_id, actor, "STATUS_CHANGED", old_status, new_status, note)
+        if new_status == "FAST_TRACK_APPROVED":
+            add_notification(conn, claim_id, "customer", "APPROVED", {"amount_inr": decision.payout})
+        elif new_status == "CUSTOMER_CONFIRMATION_PENDING":
+            add_notification(
+                conn,
+                claim_id,
+                "customer",
+                "NCB_ADVISORY",
+                {
+                    "amount_inr": decision.payout,
+                    "ncb_at_stake_inr": evaluation["ncb"]["at_stake_inr"],
+                },
+            )
+        elif new_status == "DOCS_PENDING":
+            add_notification(
+                conn,
+                claim_id,
+                "customer",
+                "DOCS_MISSING",
+                {"missing_documents": ctx.missing},
+            )
     return claim_detail(conn, claim_id)
 
 
@@ -662,10 +743,16 @@ def update_status(conn, claim_id: str, new_status: str, note: str | None = None,
             f"Cannot move a claim from {config.STATUS_LABELS.get(row['status'], row['status'])} "
             f"to {config.STATUS_LABELS.get(new_status, new_status)}."
         )
+    if row["status"] == "REJECT_RECOMMENDED" and new_status == "REJECTED" and not str(note or "").strip():
+        raise ValueError("Add a note explaining the rejection; the customer will see it.")
     updated = now_iso()
     amount = approved_amount_inr
     if new_status in ("APPROVED", "FAST_TRACK_APPROVED") and amount is None:
         amount = row["estimated_payable_inr"]
+    elif new_status == "SETTLED" and amount is None:
+        amount = row["approved_amount_inr"]
+        if amount is None:
+            amount = row["estimated_payable_inr"]
     conn.execute(
         "UPDATE claims SET status=?, status_updated_at=?, approved_amount_inr=? WHERE claim_id=?",
         (new_status, updated, amount, claim_id),
@@ -682,6 +769,44 @@ def update_status(conn, claim_id: str, new_status: str, note: str | None = None,
         add_notification(conn, claim_id, "customer", "AUTO_CLOSED", {})
     elif new_status not in ("REJECT_RECOMMENDED",):
         add_notification(conn, claim_id, "customer", "STATUS_UPDATED", {"status": new_status})
+    return claim_detail(conn, claim_id)
+
+
+def nudge_customer(conn, claim_id: str, actor: str = "ops") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    if row["status"] != "DOCS_PENDING":
+        raise ValueError("Reminders are only available while documents are pending.")
+    sent = int(row["reminders_sent"] or 0) + 1
+    if sent > 3:
+        raise ValueError("Three reminders have already been sent; auto-close is next.")
+    created = now_iso()
+    conn.execute(
+        "UPDATE claims SET reminders_sent=?, last_reminder_at=? WHERE claim_id=?",
+        (sent, created, claim_id),
+    )
+    add_notification(
+        conn,
+        claim_id,
+        "customer",
+        "REMINDER",
+        {
+            "reminders_sent": sent,
+            "missing_documents": _parse_json(row["missing_documents_json"], []),
+        },
+        created_at=created,
+    )
+    add_audit(
+        conn,
+        claim_id,
+        actor,
+        "REMINDER_SENT",
+        row["status"],
+        row["status"],
+        f"Ops nudged the customer for missing documents (reminder {sent}).",
+        created_at=created,
+    )
     return claim_detail(conn, claim_id)
 
 
@@ -873,14 +998,27 @@ def ops_summaries(conn) -> list[dict]:
             " WHERE sender='customer' AND read_by_ops_at IS NULL GROUP BY claim_id"
         )
     }
-    items = [claim_summary(row) for row in rows]
-    for item in items:
+    items = []
+    for row in rows:
+        item = claim_summary(row)
+        item["flags"] = _parse_json(row["flags_json"], [])
+        item["bucket"] = triage.bucket_for(item)
+        item["duplicate_of"] = triage.duplicate_claim_id(
+            conn, row["policy_no"], row["incident_date"], row["claim_id"]
+        )
         item["unread_messages"] = unread.get(item["claim_id"], 0)
+        items.append(item)
     return items
 
 
-def filter_claims(summaries: list[dict], *, status=None, claim_type=None, city=None, garage_id=None, q=None, sort="newest") -> list[dict]:
+def ops_bucket_counts(summaries: list[dict]) -> dict:
+    return triage.bucket_counts(summaries)
+
+
+def filter_claims(summaries: list[dict], *, bucket=None, status=None, claim_type=None, city=None, garage_id=None, q=None, sort="newest") -> list[dict]:
     items = summaries
+    if bucket and bucket != "ALL":
+        items = [c for c in items if c.get("bucket") == bucket]
     if status and status != "ALL":
         items = [c for c in items if c["status"] == status]
     if claim_type and claim_type != "ALL":

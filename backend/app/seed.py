@@ -1,7 +1,7 @@
 import json
 import shutil
 
-from . import config, db, engine, services
+from . import config, db, engine, services, triage
 
 
 def _load(name: str):
@@ -106,9 +106,10 @@ def reset_claims(conn):
             """INSERT INTO claims (claim_id, policy_no, claim_type, incident_date, reported_at, garage_id,
                 description, declarations_json, status, status_updated_at, created_at, last_customer_activity_at,
                 reminders_sent, last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
-                depreciation_inr, zero_dep_applied, decision_rule, decision_reason, missing_documents_json,
-                payout_json, policy_snapshot_json, garage_snapshot_json, channel, engine_version)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                depreciation_inr, zero_dep_applied, decision_rule, decision_reason, flags_json,
+                missing_documents_json, payout_json, policy_snapshot_json, garage_snapshot_json, channel,
+                engine_version)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 claim["claim_id"],
                 claim["policy_no"],
@@ -133,6 +134,7 @@ def reset_claims(conn):
                 "Historical claim imported from seed data."
                 if rule == "SEED"
                 else blue_reason(got, missing),
+                json.dumps([]),
                 json.dumps(missing),
                 json.dumps(payout),
                 json.dumps(services.policy_snapshot(policy)),
@@ -156,6 +158,37 @@ def reset_claims(conn):
             "INSERT INTO audit_events (claim_id, actor, action, from_status, to_status, note, created_at)"
             " VALUES (?,?,?,?,?,?,?)",
             (claim["claim_id"], "system", "SEEDED", None, status, "Historical claim imported.", status_updated_at),
+        )
+
+    # Seeded claims keep their historical status, timestamps and zero
+    # notifications. Flags are informational so the ops buckets are useful
+    # immediately after a reset.
+    for claim in seed_claims:
+        policy = policies[claim["policy_no"]]
+        garage = garages.get(claim.get("garage_id"))
+        payload = {
+            "claim_type": claim["claim_type"],
+            "incident_date": claim["incident_date"],
+            "declarations": claim.get("declarations") or {},
+            "documents_submitted": claim.get("documents_submitted") or [],
+            "estimate": claim.get("estimate") or [],
+            "claim_id": claim["claim_id"],
+        }
+        evaluation = engine.evaluate(conn, policy, payload)
+        ctx = triage.build_context(
+            conn,
+            policy,
+            claim["claim_type"],
+            claim["incident_date"],
+            claim.get("reported_at"),
+            evaluation,
+            claim_id=claim["claim_id"],
+            garage_network=bool(garage["network"]) if garage else None,
+        )
+        flags = set(triage.compute_flags(ctx))
+        conn.execute(
+            "UPDATE claims SET flags_json=? WHERE claim_id=?",
+            (json.dumps(sorted(flags)), claim["claim_id"]),
         )
 
 

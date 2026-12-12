@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS claims (
     zero_dep_applied INTEGER NOT NULL DEFAULT 0,
     decision_rule TEXT,
     decision_reason TEXT,
+    flags_json TEXT NOT NULL DEFAULT '[]',
     missing_documents_json TEXT NOT NULL DEFAULT '[]',
     payout_json TEXT,
     policy_snapshot_json TEXT NOT NULL,
@@ -183,6 +184,12 @@ def claims_conn():
         conn.close()
 
 
+def _ensure_column(conn, table: str, column: str, definition: str) -> None:
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {definition}")
+
+
 def init_schema():
     config.VAR_DIR.mkdir(parents=True, exist_ok=True)
     config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -190,3 +197,5 @@ def init_schema():
         conn.executescript(SCHEMA_POLICIES)
     with claims_conn() as conn:
         conn.executescript(SCHEMA_CLAIMS)
+        _ensure_column(conn, "claims", "last_customer_activity_at", "last_customer_activity_at TEXT")
+        _ensure_column(conn, "claims", "flags_json", "flags_json TEXT NOT NULL DEFAULT '[]'")

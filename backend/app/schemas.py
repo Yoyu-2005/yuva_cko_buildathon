@@ -1,17 +1,42 @@
-from pydantic import BaseModel, Field
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+ClaimType = Literal["accident", "theft", "flood", "glass"]
+CauseType = Literal[
+    "collision",
+    "theft",
+    "fire",
+    "flood",
+    "natural_calamity",
+    "mechanical_breakdown",
+    "electrical_breakdown",
+    "wear_and_tear",
+]
+PartType = Literal["plastic", "rubber", "fibreglass", "glass", "paint", "labour", "metal", "total"]
 
 
 class Declarations(BaseModel):
     driver_had_valid_licence: bool = True
     alcohol_involved: bool = False
     commercial_use: bool = False
-    cause: str = "collision"
+    cause: CauseType = "collision"
+
+    @field_validator("cause", mode="before")
+    @classmethod
+    def _normalise_cause(cls, value):
+        return str(value or "collision").strip().lower()
 
 
 class EstimateLine(BaseModel):
     item: str = ""
-    part_type: str
-    amount_inr: int
+    part_type: PartType
+    amount_inr: int = Field(gt=0)
+
+    @field_validator("part_type", mode="before")
+    @classmethod
+    def _normalise_part_type(cls, value):
+        return str(value or "").strip().lower()
 
 
 class CustomGarage(BaseModel):
@@ -21,7 +46,7 @@ class CustomGarage(BaseModel):
 
 
 class PreviewIn(BaseModel):
-    claim_type: str
+    claim_type: ClaimType
     incident_date: str
     reported_at: str | None = None
     garage_id: str | None = None
@@ -31,14 +56,32 @@ class PreviewIn(BaseModel):
     documents_submitted: list[str] = Field(default_factory=list)
     estimate: list[EstimateLine] = Field(default_factory=list)
 
+    @field_validator("claim_type", mode="before")
+    @classmethod
+    def _normalise_claim_type(cls, value):
+        return str(value or "").strip().lower()
+
+    @field_validator("documents_submitted", mode="before")
+    @classmethod
+    def _normalise_documents(cls, value):
+        return [str(doc).strip().upper() for doc in (value or [])]
+
 
 class FileClaimIn(PreviewIn):
     pass
 
 
 class ContractClaimIn(PreviewIn):
-    claim_id: str
+    claim_id: str = Field(min_length=1, max_length=40)
     policy_no: str
+
+    @field_validator("claim_id", mode="before")
+    @classmethod
+    def _normalise_claim_id(cls, value):
+        text = str(value or "").strip()
+        if not text:
+            raise ValueError("claim_id is required.")
+        return text
 
 
 class SessionIn(BaseModel):
