@@ -1,0 +1,756 @@
+import json
+import uuid
+from datetime import date, datetime, timedelta
+
+from . import config, engine
+
+APPROVED_SQL = "(" + ",".join("?" for _ in config.APPROVED_STATUSES) + ")"
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def today_iso() -> str:
+    return date.today().isoformat()
+
+
+def norm(value) -> str:
+    return "".join(str(value or "").split()).upper()
+
+
+# ---------------------------------------------------------------- policies
+
+
+def policy_row_to_dict(row) -> dict:
+    data = dict(row)
+    data["zero_dep_addon"] = bool(data.get("zero_dep_addon"))
+    data["network"] = bool(data.get("network"))
+    return data
+
+
+def get_policy(conn, policy_no: str) -> dict | None:
+    wanted = norm(policy_no)
+    for row in conn.execute("SELECT * FROM policies"):
+        if norm(row["policy_no"]) == wanted:
+            return policy_row_to_dict(row)
+    return None
+
+
+def list_policies(conn) -> list[dict]:
+    return [policy_row_to_dict(row) for row in conn.execute("SELECT * FROM policies ORDER BY policy_no")]
+
+
+def get_garage(conn, garage_id: str | None) -> dict | None:
+    if not garage_id:
+        return None
+    row = conn.execute("SELECT * FROM garages WHERE garage_id=?", (garage_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def list_garages(conn) -> list[dict]:
+    return [dict(row) for row in conn.execute("SELECT * FROM garages ORDER BY city, name")]
+
+
+def policy_snapshot(policy: dict) -> dict:
+    return {
+        "policy_no": policy["policy_no"],
+        "holder_first_name": policy["holder_first_name"],
+        "city": policy["city"],
+        "vehicle": {
+            "make_model": policy["make_model"],
+            "reg_no": policy["reg_no"],
+            "first_registration_date": policy["first_registration_date"],
+        },
+        "first_registration_date": policy["first_registration_date"],
+        "idv_inr": policy["idv_inr"],
+        "start_date": policy["start_date"],
+        "end_date": policy["end_date"],
+        "zero_dep_addon": bool(policy["zero_dep_addon"]),
+        "ncb_percent": policy["ncb_percent"],
+        "base_od_premium_inr": policy["base_od_premium_inr"],
+    }
+
+
+def lookup_garage(garage_id: str | None) -> dict | None:
+    if not garage_id:
+        return None
+    from .db import policy_conn
+
+    with policy_conn() as conn:
+        return get_garage(conn, garage_id)
+
+
+def garage_snapshot(garage: dict | None) -> dict | None:
+    if not garage:
+        return None
+    return {
+        "garage_id": garage["garage_id"],
+        "name": garage["name"],
+        "city": garage["city"],
+        "network": bool(garage["network"]),
+    }
+
+
+# ---------------------------------------------------------------- claims
+
+
+def approved_claim_count(conn, policy_no: str, start: str, end: str, exclude_id: str | None = None) -> int:
+    query = (
+        "SELECT COUNT(*) AS c FROM claims WHERE policy_no=? AND status IN "
+        + APPROVED_SQL
+        + " AND incident_date>=? AND incident_date<=?"
+    )
+    params = [policy_no, *config.APPROVED_STATUSES, start, end]
+    if exclude_id:
+        query += " AND claim_id<>?"
+        params.append(exclude_id)
+    row = conn.execute(query, params).fetchone()
+    return int(row["c"] or 0)
+
+
+def next_claim_id(conn) -> str:
+    row = conn.execute(
+        "SELECT MAX(CAST(substr(claim_id, 4) AS INTEGER)) AS m FROM claims WHERE claim_id LIKE 'CL-%'"
+    ).fetchone()
+    return f"CL-{int(row['m'] or 0) + 1:04d}"
+
+
+def _parse_json(value, fallback):
+    if not value:
+        return fallback
+    try:
+        return json.loads(value)
+    except Exception:
+        return fallback
+
+
+def claim_summary(row) -> dict:
+    snap = _parse_json(row["policy_snapshot_json"], {})
+    vehicle = snap.get("vehicle") or {}
+    return {
+        "claim_id": row["claim_id"],
+        "policy_no": row["policy_no"],
+        "claim_type": row["claim_type"],
+        "incident_date": row["incident_date"],
+        "reported_at": row["reported_at"],
+        "garage_id": row["garage_id"],
+        "description": row["description"],
+        "status": row["status"],
+        "status_updated_at": row["status_updated_at"],
+        "created_at": row["created_at"],
+        "estimated_payable_inr": row["estimated_payable_inr"],
+        "approved_amount_inr": row["approved_amount_inr"],
+        "missing_documents": _parse_json(row["missing_documents_json"], []),
+        "holder_first_name": snap.get("holder_first_name"),
+        "city": snap.get("city"),
+        "reg_no": vehicle.get("reg_no"),
+        "make_model": vehicle.get("make_model"),
+        "channel": row["channel"],
+        "zero_dep_applied": bool(row["zero_dep_applied"]),
+        "garage": _parse_json(row["garage_snapshot_json"], None),
+        "claim_type_label": config.CLAIM_TYPE_LABELS.get(row["claim_type"], row["claim_type"]),
+    }
+
+
+def next_step(claim: dict) -> str:
+    status = claim["status"]
+    payable = claim.get("estimated_payable_inr") or 0
+    if status == "DOCS_PENDING":
+        missing = claim.get("missing_documents") or []
+        labels = [config.DOC_LABELS.get(d, d) for d in missing]
+        return "We still need: " + ", ".join(labels) if labels else "We still need a few documents."
+    if status in ("SUBMITTED", "MANUAL_REVIEW", "SENIOR_REVIEW", "REJECT_RECOMMENDED"):
+        return "Your claim is with our claims team. No action is needed right now."
+    if status == "CUSTOMER_CONFIRMATION_PENDING":
+        return "Choose whether to go ahead, or keep your no-claim bonus."
+    if status in ("FAST_TRACK_APPROVED", "APPROVED"):
+        return f"Approved for ₹{payable:,}. Payment is processed after settlement."
+    if status == "SETTLED":
+        amount = claim.get("approved_amount_inr") or payable
+        return f"Settled. ₹{amount:,} has been processed."
+    if status == "REJECTED":
+        return "This claim was not approved. Contact support if you think this is wrong."
+    if status == "AUTO_CLOSED":
+        return "This claim was closed because documents were not received. You can contact support."
+    return "We're processing your claim."
+
+
+def claim_detail(conn, claim_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    data = claim_summary(row)
+    data["policy"] = _parse_json(row["policy_snapshot_json"], {})
+    data["garage"] = _parse_json(row["garage_snapshot_json"], None)
+    data["declarations"] = _parse_json(row["declarations_json"], {})
+    data["payout"] = _parse_json(row["payout_json"], None)
+    data["ncb"] = (
+        engine.ncb_summary(data["policy"], data["payout"].get("estimated_payable_inr") or 0)
+        if data["payout"]
+        else None
+    )
+    data["missing_documents"] = _parse_json(row["missing_documents_json"], [])
+    data["reminders_sent"] = row["reminders_sent"]
+    data["last_reminder_at"] = row["last_reminder_at"]
+    data["decision_rule"] = row["decision_rule"]
+    data["decision_reason"] = row["decision_reason"]
+    data["engine_version"] = row["engine_version"]
+    data["documents"] = [
+        {
+            "doc_type": doc["doc_type"],
+            "file_name": doc["file_name"],
+            "mime": doc["mime"],
+            "size": doc["size"],
+            "uploaded_at": doc["uploaded_at"],
+            "has_file": bool(doc["file_name"]),
+        }
+        for doc in conn.execute(
+            "SELECT * FROM claim_documents WHERE claim_id=? ORDER BY doc_type", (claim_id,)
+        )
+    ]
+    data["estimates"] = [
+        dict(est)
+        for est in conn.execute(
+            "SELECT item, part_type, amount_inr FROM claim_estimates WHERE claim_id=? ORDER BY sort_order, id",
+            (claim_id,),
+        )
+    ]
+    data["audit"] = [
+        {
+            "id": ev["id"],
+            "actor": ev["actor"],
+            "action": ev["action"],
+            "from_status": ev["from_status"],
+            "to_status": ev["to_status"],
+            "note": ev["note"],
+            "created_at": ev["created_at"],
+        }
+        for ev in conn.execute(
+            "SELECT * FROM audit_events WHERE claim_id=? ORDER BY id", (claim_id,)
+        )
+    ]
+    data["notifications"] = [
+        {
+            "template": n["template"],
+            "audience": n["audience"],
+            "payload": _parse_json(n["payload_json"], {}),
+            "created_at": n["created_at"],
+        }
+        for n in conn.execute(
+            "SELECT * FROM notifications WHERE claim_id=? ORDER BY id", (claim_id,)
+        )
+    ]
+    data["next_step"] = next_step(data)
+    data["allowed_transitions"] = config.ALLOWED_TRANSITIONS.get(data["status"], [])
+    data["claim_type_label"] = config.CLAIM_TYPE_LABELS.get(data["claim_type"], data["claim_type"])
+    return data
+
+
+def add_audit(conn, claim_id, actor, action, from_status=None, to_status=None, note=None, created_at=None):
+    conn.execute(
+        "INSERT INTO audit_events (claim_id, actor, action, from_status, to_status, note, created_at)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (claim_id, actor, action, from_status, to_status, note, created_at or now_iso()),
+    )
+
+
+def add_notification(conn, claim_id, audience, template, payload=None, created_at=None):
+    conn.execute(
+        "INSERT INTO notifications (claim_id, audience, template, payload_json, created_at) VALUES (?,?,?,?,?)",
+        (claim_id, audience, template, json.dumps(payload or {}), created_at or now_iso()),
+    )
+
+
+def validate_payload(payload: dict, require_garage: bool = True) -> dict:
+    claim_type = str(payload.get("claim_type") or "").lower().strip()
+    if claim_type not in config.CLAIM_TYPES:
+        raise ValueError("Choose a valid claim type: accident, theft, flood or glass.")
+
+    incident_date = str(payload.get("incident_date") or "")[:10]
+    try:
+        date.fromisoformat(incident_date)
+    except ValueError as exc:
+        raise ValueError("Incident date must be a real date (YYYY-MM-DD).") from exc
+
+    reported_at = str(payload.get("reported_at") or now_iso())
+    if reported_at[:10] < incident_date:
+        raise ValueError("The report date cannot be before the incident date.")
+    if incident_date > today_iso():
+        raise ValueError("The incident date cannot be in the future.")
+
+    declarations = dict(payload.get("declarations") or {})
+    cause = str(declarations.get("cause") or "collision")
+    if cause not in config.CAUSE_OPTIONS:
+        raise ValueError("Choose a valid cause for the incident.")
+    declarations["cause"] = cause
+    for key in ("driver_had_valid_licence", "alcohol_involved", "commercial_use"):
+        declarations[key] = bool(declarations.get(key, key == "driver_had_valid_licence"))
+
+    required = engine.required_documents(claim_type)
+    submitted = engine.normalise_documents(payload.get("documents_submitted") or [])
+    extra = [doc for doc in submitted if doc not in required]
+    if extra:
+        raise ValueError(
+            "These documents are not required for this claim type: " + ", ".join(extra)
+        )
+
+    estimate = normalise_estimate(payload.get("estimate") or [], claim_type)
+
+    garage_id = payload.get("garage_id") or None
+    if require_garage and claim_type != "theft" and not garage_id:
+        raise ValueError("Choose a garage for this claim.")
+    if garage_id and not lookup_garage(garage_id):
+        raise ValueError("That garage could not be found.")
+
+    return {
+        "claim_type": claim_type,
+        "incident_date": incident_date,
+        "reported_at": reported_at,
+        "garage_id": garage_id,
+        "description": str(payload.get("description") or "").strip()[:2000],
+        "declarations": declarations,
+        "documents_submitted": submitted,
+        "estimate": estimate,
+    }
+
+
+def normalise_estimate(lines, claim_type: str) -> list[dict]:
+    out = []
+    for line in lines or []:
+        part_type = str(line.get("part_type") or "").lower().strip()
+        if part_type not in config.PART_TYPES:
+            raise ValueError(f"Unknown part type: {part_type or '(blank)'}.")
+        if part_type == "total" and claim_type != "theft":
+            raise ValueError("The 'total' part type is only used for theft claims.")
+        if claim_type == "theft" and part_type != "total":
+            raise ValueError("For theft claims, the estimate line must use the 'total' part type.")
+        try:
+            amount = int(line.get("amount_inr"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Every estimate line needs a whole-rupee amount.") from exc
+        if amount <= 0:
+            raise ValueError("Estimate amounts must be greater than zero.")
+        item = str(line.get("item") or "").strip()[:120] or part_type.title()
+        out.append({"item": item, "part_type": part_type, "amount_inr": amount})
+    if len(out) > 40:
+        raise ValueError("Keep the estimate to 40 lines or fewer.")
+    return out
+
+
+def evaluate_payload(conn, policy: dict, payload: dict, claim_id: str | None = None, require_garage: bool = True) -> dict:
+    cleaned = validate_payload(payload, require_garage=require_garage)
+    ev = engine.evaluate(conn, policy, {**cleaned, "claim_id": claim_id})
+    return {"payload": cleaned, "evaluation": ev}
+
+
+def status_for(evaluation: dict) -> str:
+    if evaluation["invalid"]:
+        return "REJECT_RECOMMENDED"
+    if evaluation["missing_documents"]:
+        return "DOCS_PENDING"
+    return "SUBMITTED"
+
+
+def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id: str | None = None, channel: str = "customer") -> dict:
+    claim_id = (claim_id or "").strip() or next_claim_id(conn)
+    if len(claim_id) > 40:
+        raise ValueError("Claim reference is too long.")
+    claim_id = claim_id.upper()
+    conn.execute("DELETE FROM claims WHERE claim_id=?", (claim_id,))
+
+    status = status_for(evaluation)
+    garage = lookup_garage(cleaned.get("garage_id"))
+    created = now_iso()
+    payout = evaluation["payout"]
+
+    if evaluation["coverage"]["active_on_incident"] is False:
+        rule, reason = "M-7", "Policy was not active on the incident date."
+    elif evaluation["coverage"]["exclusions"]:
+        rule, reason = "M-6", "; ".join(evaluation["coverage"]["reasons"])
+    elif evaluation["missing_documents"]:
+        rule = "B1"
+        reason = "Waiting for: " + ", ".join(evaluation["missing_documents"])
+    else:
+        rule, reason = "L1", "Documents complete; submitted for ops review."
+
+    conn.execute(
+        """INSERT INTO claims (claim_id, policy_no, claim_type, incident_date, reported_at, garage_id,
+            description, declarations_json, status, status_updated_at, created_at, reminders_sent,
+            last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
+            depreciation_inr, zero_dep_applied, decision_rule, decision_reason, missing_documents_json,
+            payout_json, policy_snapshot_json, garage_snapshot_json, channel, engine_version)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            claim_id,
+            policy["policy_no"],
+            cleaned["claim_type"],
+            cleaned["incident_date"],
+            cleaned["reported_at"],
+            cleaned.get("garage_id"),
+            cleaned.get("description"),
+            json.dumps(cleaned["declarations"]),
+            status,
+            created,
+            created,
+            0,
+            None,
+            None,
+            payout["estimated_payable_inr"],
+            payout["gross_estimate_inr"],
+            payout["depreciation_inr"],
+            1 if payout["zero_dep_applied"] else 0,
+            rule,
+            reason,
+            json.dumps(evaluation["missing_documents"]),
+            json.dumps(payout),
+            json.dumps(policy_snapshot(policy)),
+            json.dumps(garage_snapshot(garage)) if garage else None,
+            channel,
+            config.ENGINE_VERSION,
+        ),
+    )
+
+    for doc in cleaned["documents_submitted"]:
+        conn.execute(
+            "INSERT INTO claim_documents (claim_id, doc_type, uploaded_at) VALUES (?,?,?)",
+            (claim_id, doc, created),
+        )
+    for index, line in enumerate(cleaned["estimate"]):
+        conn.execute(
+            "INSERT INTO claim_estimates (claim_id, item, part_type, amount_inr, sort_order)"
+            " VALUES (?,?,?,?,?)",
+            (claim_id, line["item"], line["part_type"], line["amount_inr"], index),
+        )
+
+    add_notification(conn, claim_id, "customer", "ACK")
+    if status == "DOCS_PENDING":
+        add_notification(
+            conn,
+            claim_id,
+            "customer",
+            "DOCS_MISSING",
+            {"missing_documents": evaluation["missing_documents"]},
+        )
+
+    add_audit(conn, claim_id, "customer" if channel == "customer" else "api", "CLAIM_FILED", None, status, reason)
+    return claim_detail(conn, claim_id)
+
+
+def recompute_claim(conn, claim_id: str, actor: str = "system") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    if row["status"] in config.TERMINAL_STATUSES:
+        return claim_detail(conn, claim_id)
+
+    policy = _parse_json(row["policy_snapshot_json"], {})
+    estimates = [
+        dict(est)
+        for est in conn.execute(
+            "SELECT item, part_type, amount_inr FROM claim_estimates WHERE claim_id=? ORDER BY sort_order, id",
+            (claim_id,),
+        )
+    ]
+    docs = [
+        doc["doc_type"]
+        for doc in conn.execute("SELECT doc_type FROM claim_documents WHERE claim_id=?", (claim_id,))
+    ]
+    evaluation = engine.evaluate(
+        conn,
+        policy,
+        {
+            "claim_type": row["claim_type"],
+            "incident_date": row["incident_date"],
+            "declarations": _parse_json(row["declarations_json"], {}),
+            "documents_submitted": docs,
+            "estimate": estimates,
+            "claim_id": claim_id,
+        },
+    )
+
+    old_status = row["status"]
+    new_status = old_status
+    if old_status in ("SUBMITTED", "DOCS_PENDING"):
+        new_status = "DOCS_PENDING" if evaluation["missing_documents"] else "SUBMITTED"
+
+    payout = evaluation["payout"]
+    updated = now_iso()
+    conn.execute(
+        """UPDATE claims SET status=?, status_updated_at=?, estimated_payable_inr=?, gross_estimate_inr=?,
+           depreciation_inr=?, zero_dep_applied=?, missing_documents_json=?, payout_json=?,
+           decision_reason=? WHERE claim_id=?""",
+        (
+            new_status,
+            updated if new_status != old_status else row["status_updated_at"],
+            payout["estimated_payable_inr"],
+            payout["gross_estimate_inr"],
+            payout["depreciation_inr"],
+            1 if payout["zero_dep_applied"] else 0,
+            json.dumps(evaluation["missing_documents"]),
+            json.dumps(payout),
+            (
+                "Waiting for: " + ", ".join(evaluation["missing_documents"])
+                if evaluation["missing_documents"]
+                else "Documents complete; submitted for ops review."
+            ),
+            claim_id,
+        ),
+    )
+    if new_status != old_status:
+        add_audit(
+            conn,
+            claim_id,
+            actor,
+            "STATUS_CHANGED",
+            old_status,
+            new_status,
+            "Documents complete" if new_status == "SUBMITTED" else "Documents now missing",
+        )
+    return claim_detail(conn, claim_id)
+
+
+def declare_document(conn, claim_id: str, doc_type: str, actor: str = "customer", file_meta: dict | None = None) -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    if row["status"] in config.TERMINAL_STATUSES:
+        raise ValueError("This claim is closed; documents can no longer be added.")
+    doc_type = str(doc_type or "").strip().upper()
+    if doc_type not in engine.required_documents(row["claim_type"]):
+        raise ValueError("That document is not required for this claim type.")
+
+    meta = file_meta or {}
+    conn.execute(
+        """INSERT INTO claim_documents (claim_id, doc_type, file_name, mime, size, storage_path, uploaded_at)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(claim_id, doc_type) DO UPDATE SET
+             file_name=COALESCE(excluded.file_name, claim_documents.file_name),
+             mime=COALESCE(excluded.mime, claim_documents.mime),
+             size=COALESCE(NULLIF(excluded.size,0), claim_documents.size),
+             storage_path=COALESCE(excluded.storage_path, claim_documents.storage_path),
+             uploaded_at=excluded.uploaded_at""",
+        (
+            claim_id,
+            doc_type,
+            meta.get("file_name"),
+            meta.get("mime"),
+            int(meta.get("size") or 0),
+            meta.get("storage_path"),
+            now_iso(),
+        ),
+    )
+    add_audit(
+        conn,
+        claim_id,
+        actor,
+        "DOCUMENT_ADDED",
+        row["status"],
+        row["status"],
+        f"{doc_type} added" + (f" ({meta.get('file_name')})" if meta.get("file_name") else ""),
+    )
+    return recompute_claim(conn, claim_id, actor)
+
+
+def set_estimate(conn, claim_id: str, lines, actor: str = "customer") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    if row["status"] in config.TERMINAL_STATUSES:
+        raise ValueError("This claim is closed; the estimate can no longer change.")
+    cleaned = normalise_estimate(lines, row["claim_type"])
+    conn.execute("DELETE FROM claim_estimates WHERE claim_id=?", (claim_id,))
+    for index, line in enumerate(cleaned):
+        conn.execute(
+            "INSERT INTO claim_estimates (claim_id, item, part_type, amount_inr, sort_order)"
+            " VALUES (?,?,?,?,?)",
+            (claim_id, line["item"], line["part_type"], line["amount_inr"], index),
+        )
+    if cleaned and row["claim_type"] != "theft":
+        conn.execute(
+            """INSERT INTO claim_documents (claim_id, doc_type, file_name, mime, size, uploaded_at)
+               VALUES (?,?,?,?,?,?)
+               ON CONFLICT(claim_id, doc_type) DO UPDATE SET uploaded_at=excluded.uploaded_at""",
+            (claim_id, "REPAIR_ESTIMATE", "Repair estimate (line items)", None, 0, now_iso()),
+        )
+    add_audit(
+        conn,
+        claim_id,
+        actor,
+        "ESTIMATE_UPDATED",
+        row["status"],
+        row["status"],
+        f"{len(cleaned)} line(s), ₹{sum(l['amount_inr'] for l in cleaned):,}",
+    )
+    return recompute_claim(conn, claim_id, actor)
+
+
+def update_status(conn, claim_id: str, new_status: str, note: str | None = None, approved_amount_inr: int | None = None, actor: str = "ops") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    new_status = str(new_status or "").upper()
+    if new_status not in config.STATUSES:
+        raise ValueError("Unknown claim status.")
+    allowed = config.ALLOWED_TRANSITIONS.get(row["status"], [])
+    if new_status not in allowed:
+        raise ValueError(
+            f"Cannot move a claim from {config.STATUS_LABELS.get(row['status'], row['status'])} "
+            f"to {config.STATUS_LABELS.get(new_status, new_status)}."
+        )
+    updated = now_iso()
+    amount = approved_amount_inr
+    if new_status in ("APPROVED", "FAST_TRACK_APPROVED") and amount is None:
+        amount = row["estimated_payable_inr"]
+    conn.execute(
+        "UPDATE claims SET status=?, status_updated_at=?, approved_amount_inr=? WHERE claim_id=?",
+        (new_status, updated, amount, claim_id),
+    )
+    add_audit(conn, claim_id, actor, "STATUS_CHANGED", row["status"], new_status, note)
+
+    if new_status in ("APPROVED", "FAST_TRACK_APPROVED"):
+        add_notification(conn, claim_id, "customer", "APPROVED", {"amount_inr": amount})
+    elif new_status == "REJECTED":
+        add_notification(conn, claim_id, "customer", "REJECTED", {"note": note or ""})
+    elif new_status == "SETTLED":
+        add_notification(conn, claim_id, "customer", "SETTLED", {"amount_inr": amount or row["estimated_payable_inr"]})
+    elif new_status == "AUTO_CLOSED":
+        add_notification(conn, claim_id, "customer", "AUTO_CLOSED", {})
+    elif new_status not in ("REJECT_RECOMMENDED",):
+        add_notification(conn, claim_id, "customer", "STATUS_UPDATED", {"status": new_status})
+    return claim_detail(conn, claim_id)
+
+
+def list_customer_claims(conn, policy_no: str) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM claims WHERE policy_no=? ORDER BY created_at DESC", (policy_no,)
+    ).fetchall()
+    return [claim_summary(row) for row in rows]
+
+
+def ops_summaries(conn) -> list[dict]:
+    rows = conn.execute("SELECT * FROM claims ORDER BY created_at DESC").fetchall()
+    return [claim_summary(row) for row in rows]
+
+
+def filter_claims(summaries: list[dict], *, status=None, claim_type=None, city=None, garage_id=None, q=None, sort="newest") -> list[dict]:
+    items = summaries
+    if status and status != "ALL":
+        items = [c for c in items if c["status"] == status]
+    if claim_type and claim_type != "ALL":
+        items = [c for c in items if c["claim_type"] == claim_type]
+    if city and city != "ALL":
+        items = [c for c in items if (c.get("city") or "").lower() == city.lower()]
+    if garage_id and garage_id != "ALL":
+        items = [c for c in items if c.get("garage_id") == garage_id]
+    if q:
+        needle = str(q).lower().strip()
+        items = [
+            c
+            for c in items
+            if needle in " ".join(
+                str(c.get(k) or "")
+                for k in ("claim_id", "policy_no", "reg_no", "holder_first_name", "make_model", "description")
+            ).lower()
+        ]
+    if sort == "oldest":
+        items = sorted(items, key=lambda c: c["created_at"])
+    elif sort == "payout_desc":
+        items = sorted(items, key=lambda c: c.get("estimated_payable_inr") or 0, reverse=True)
+    elif sort == "payout_asc":
+        items = sorted(items, key=lambda c: c.get("estimated_payable_inr") or 0)
+    elif sort == "sla":
+        items = sorted(items, key=lambda c: c["status_updated_at"])
+    else:
+        items = sorted(items, key=lambda c: c["created_at"], reverse=True)
+    return items
+
+
+def ops_counts(summaries: list[dict]) -> dict:
+    counts = {"ALL": len(summaries)}
+    for status in config.STATUSES:
+        counts[status] = sum(1 for c in summaries if c["status"] == status)
+    return counts
+
+
+# ---------------------------------------------------------------- invalid intakes
+
+
+def create_invalid_intake(conn, policy: dict, cleaned: dict, evaluation: dict) -> dict:
+    reasons = evaluation["coverage"]["reasons"] or ["The policy does not cover this claim."]
+    if not evaluation["coverage"]["active_on_incident"]:
+        code = "POLICY_INACTIVE"
+    elif evaluation["coverage"]["exclusions"]:
+        code = "EXCLUSION"
+    else:
+        code = "NOT_ELIGIBLE"
+    reason_text = " ".join(reasons)
+    cutoff = (datetime.now() - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%S")
+    existing = conn.execute(
+        """SELECT * FROM invalid_intakes
+           WHERE policy_no=? AND incident_date=? AND reason_code=? AND created_at>=?
+           ORDER BY created_at DESC LIMIT 1""",
+        (policy["policy_no"], cleaned["incident_date"], code, cutoff),
+    ).fetchone()
+    if existing:
+        return intake_detail(conn, existing["intake_id"])
+
+    intake_id = "IN-" + uuid.uuid4().hex[:6].upper()
+    payload = {
+        "claim_type": cleaned["claim_type"],
+        "incident_date": cleaned["incident_date"],
+        "description": cleaned["description"],
+        "declarations": cleaned["declarations"],
+        "documents_submitted": cleaned["documents_submitted"],
+        "estimate": cleaned["estimate"],
+        "garage_id": cleaned.get("garage_id"),
+        "policy": policy_snapshot(policy),
+        "garage": garage_snapshot(lookup_garage(cleaned.get("garage_id"))),
+    }
+    conn.execute(
+        """INSERT INTO invalid_intakes (intake_id, policy_no, reg_no, claim_type, incident_date, reported_at,
+            declarations_json, garage_id, description, reason_code, reason_text, payload_json, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            intake_id,
+            policy["policy_no"],
+            policy["reg_no"],
+            cleaned["claim_type"],
+            cleaned["incident_date"],
+            cleaned["reported_at"],
+            json.dumps(cleaned["declarations"]),
+            cleaned.get("garage_id"),
+            cleaned["description"],
+            code,
+            reason_text,
+            json.dumps(payload),
+            now_iso(),
+        ),
+    )
+    return intake_detail(conn, intake_id)
+
+
+def intake_detail(conn, intake_id: str) -> dict | None:
+    row = conn.execute("SELECT * FROM invalid_intakes WHERE intake_id=?", (intake_id,)).fetchone()
+    if not row:
+        return None
+    data = dict(row)
+    data["declarations"] = _parse_json(row["declarations_json"], {})
+    data["payload"] = _parse_json(row["payload_json"], {})
+    data["claim_type_label"] = config.CLAIM_TYPE_LABELS.get(row["claim_type"], row["claim_type"])
+    return data
+
+
+def list_intakes(conn) -> list[dict]:
+    rows = conn.execute("SELECT * FROM invalid_intakes ORDER BY created_at DESC").fetchall()
+    return [intake_detail(conn, row["intake_id"]) for row in rows]
+
+
+def update_intake(conn, intake_id: str, ops_state: str, ops_note: str | None) -> dict | None:
+    if ops_state not in ("NEW", "REVIEWED", "CLOSED_FOR_RECORD"):
+        raise ValueError("Unknown intake state.")
+    conn.execute(
+        "UPDATE invalid_intakes SET ops_state=?, ops_note=? WHERE intake_id=?",
+        (ops_state, ops_note, intake_id),
+    )
+    return intake_detail(conn, intake_id)
