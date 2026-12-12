@@ -172,7 +172,19 @@ def main():
     )
 
     status, body = call("POST", f"/api/customer/claims/{claim_id}/documents", {"doc_type": "REPAIR_ESTIMATE"}, auth)
-    check("late document flips to SUBMITTED", status == 200 and body.get("status") == "SUBMITTED", str(body)[:250])
+    check(
+        "late document re-triages out of DOCS_PENDING",
+        status == 200
+        and body.get("status") in (
+            "MANUAL_REVIEW",
+            "SENIOR_REVIEW",
+            "CUSTOMER_CONFIRMATION_PENDING",
+            "FAST_TRACK_APPROVED",
+            "REJECT_RECOMMENDED",
+        )
+        and body.get("missing_documents") == [],
+        str(body)[:250],
+    )
     doc = next((d for d in body.get("documents", []) if d["doc_type"] == "REPAIR_ESTIMATE"), None)
     check(
         "late document tagged after filing",
@@ -312,7 +324,9 @@ def main():
             "missing_documents",
             "notifications",
         }
-        and body["status"] == "SUBMITTED",
+        and body["status"] == "FAST_TRACK_APPROVED"
+        and body["estimated_payable_inr"] == 4000
+        and body["notifications"] == ["ACK", "APPROVED"],
         str(body),
     )
     call("POST", "/api/admin/reset", {})

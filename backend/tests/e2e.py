@@ -110,7 +110,7 @@ def main():
         auth,
     )
     check("estimate saved", status == 200, str(body)[:200])
-    check("auto SUBMITTED", body["status"] == "SUBMITTED", body["status"])
+    check("auto FAST_TRACK_APPROVED", body["status"] == "FAST_TRACK_APPROVED", body["status"])
     check("payout 6750", body["estimated_payable_inr"] == 6750, str(body["estimated_payable_inr"]))
 
     # --- multipart upload --------------------------------------------------
@@ -148,30 +148,62 @@ def main():
     status, body = call("/api/ops/claims", headers=OPS)
     check("ops queue loads", status == 200 and body["counts"]["ALL"] >= 14, str(body.get("counts")))
     status, body = call(f"/api/ops/claims/{claim_id}", headers=OPS)
-    check("ops sees new claim", status == 200 and body["status"] == "SUBMITTED")
+    check("ops sees new claim", status == 200 and body["status"] == "FAST_TRACK_APPROVED")
+    check("auto approval amount", status == 200 and body["approved_amount_inr"] == 6750, str(body.get("approved_amount_inr")))
     check("policy snapshot stored", body["policy"]["policy_no"] == "MP-1006")
     check("documents on claim", any(d["doc_type"] == "PHOTOS" and d["has_file"] for d in body["documents"]))
 
-    # --- transition + customer visibility ---------------------------------
-    status, body = call(
-        f"/api/ops/claims/{claim_id}",
-        {"status": "MANUAL_REVIEW", "note": "Estimate looks consistent."},
-        OPS,
-        method="PATCH",
-    )
-    check("ops moves to MANUAL_REVIEW", status == 200 and body["status"] == "MANUAL_REVIEW")
+    # --- Phase 2 fast-track lifecycle: customer visibility + settlement ---
     status, body = call(f"/api/customer/claims/{claim_id}", headers=auth)
-    check("customer sees review", status == 200 and body["status"] == "MANUAL_REVIEW")
-    check("customer notification added", any(n["template"] == "STATUS_UPDATED" for n in body["notifications"]))
+    check("customer sees auto approval", status == 200 and body["status"] == "FAST_TRACK_APPROVED")
+    check("approval notification", any(n["template"] == "APPROVED" for n in body["notifications"]))
 
     status, body = call(
         f"/api/ops/claims/{claim_id}",
+        {"status": "SETTLED", "note": "Settled after fast-track approval."},
+        OPS,
+        method="PATCH",
+    )
+    check("ops settles fast-track claim", status == 200 and body["status"] == "SETTLED", str(body)[:200])
+    status, body = call(f"/api/customer/claims/{claim_id}", headers=auth)
+    check("customer sees settlement", status == 200 and body["status"] == "SETTLED")
+    check("settlement notification", any(n["template"] == "SETTLED" for n in body["notifications"]))
+
+    # --- manual review lifecycle: escalate then approve -------------------
+    manual = dict(
+        base_claim,
+        claim_id="E2E-REVIEW",
+        policy_no="MP-1006",
+        incident_date="2026-11-20",
+        reported_at="2026-11-28T10:00:00",
+        documents_submitted=["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
+        estimate=[
+            {"item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000},
+            {"item": "Paint", "part_type": "paint", "amount_inr": 3000},
+            {"item": "Labour", "part_type": "labour", "amount_inr": 2000},
+        ],
+    )
+    status, body = call("/api/claims", manual)
+    check("late intimation lands in manual review", status == 200 and body["status"] == "MANUAL_REVIEW", str(body)[:200])
+    status, body = call(
+        "/api/ops/claims/E2E-REVIEW",
+        {"status": "SENIOR_REVIEW", "note": "Escalating for a second look."},
+        OPS,
+        method="PATCH",
+    )
+    check("ops escalates to senior review", status == 200 and body["status"] == "SENIOR_REVIEW", str(body)[:200])
+    status, body = call("/api/customer/claims/E2E-REVIEW", headers=auth)
+    check("customer sees senior review", status == 200 and body["status"] == "SENIOR_REVIEW")
+    check("customer notification added", any(n["template"] == "STATUS_UPDATED" for n in body["notifications"]))
+
+    status, body = call(
+        "/api/ops/claims/E2E-REVIEW",
         {"status": "APPROVED", "approved_amount_inr": 6000, "note": "Approved at 6,000."},
         OPS,
         method="PATCH",
     )
-    check("ops approves", status == 200 and body["approved_amount_inr"] == 6000)
-    status, body = call(f"/api/customer/claims/{claim_id}", headers=auth)
+    check("ops approves", status == 200 and body["approved_amount_inr"] == 6000, str(body)[:200])
+    status, body = call("/api/customer/claims/E2E-REVIEW", headers=auth)
     check("customer sees approval", body["status"] == "APPROVED" and body["approved_amount_inr"] == 6000)
     check("approval notification", any(n["template"] == "APPROVED" for n in body["notifications"]))
 
@@ -185,6 +217,8 @@ def main():
         base_claim,
         claim_id="PC-1",
         policy_no="MP-1006",
+        incident_date="2026-09-15",
+        reported_at="2026-09-15T10:00:00",
         documents_submitted=["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
         estimate=[
             {"item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000},
@@ -193,7 +227,7 @@ def main():
         ],
     )
     status, body = call("/api/claims", contract_valid)
-    check("contract valid 200", status == 200 and body["status"] == "SUBMITTED", str(body)[:200])
+    check("contract valid 200", status == 200 and body["status"] == "FAST_TRACK_APPROVED", str(body)[:200])
     check("contract payout 6750", body["estimated_payable_inr"] == 6750)
 
     contract_excluded = dict(
@@ -215,12 +249,7 @@ def main():
     status, body = call(
         "/api/claims", dict(contract_valid, claim_id="PC-UNKNOWN", policy_no="MP-9999")
     )
-    check("contract unknown policy 200", status == 200, str(body)[:200])
-    check(
-        "contract unknown verdict",
-        body["status"] == "REJECT_RECOMMENDED" and "POLICY_INACTIVE" in body["flags"],
-        str(body)[:200],
-    )
+    check("contract unknown policy 404", status == 404, str(body)[:200])
 
     # --- reset restores seed exactly --------------------------------------
     status, body = call("/api/admin/reset", {}, method="POST")
