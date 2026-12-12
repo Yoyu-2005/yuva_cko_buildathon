@@ -118,52 +118,547 @@ flowchart LR
   name/address/phone. Custom garages are snapshotted on the claim as
   out-of-network and never written to the garage master.
 
-## API contract
+## API documentation
 
-`POST /api/claims` and `/api/admin/*` are unauthenticated by design and never
-return a 4xx for an invalid policy or exclusion — they return `200` with
-`status: "REJECT_RECOMMENDED"` and a flag.
+Base URL: `http://localhost:8000`. Interactive docs: `http://localhost:8000/docs`. Long responses are shortened with `...`.
 
-```http
-POST /api/claims
-{
-  "claim_id": "PC-1",
-  "policy_no": "MP-1006",
-  "claim_type": "accident",
-  "incident_date": "2026-12-01",
-  "reported_at": "2026-12-01T20:00:00",
-  "garage_id": "G-01",
-  "description": "…",
-  "declarations": { "driver_had_valid_licence": true, "alcohol_involved": false,
-                    "commercial_use": false, "cause": "collision" },
-  "documents_submitted": ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"],
-  "estimate": [{ "item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000 }]
-}
+### Judging API (no auth)
+
+#### `POST /api/admin/reset`
+
+Auth: none  
+Request body: `{}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/admin/reset -H "Content-Type: application/json" -d '{}'
 ```
-
+Response `200`:
 ```json
-{
-  "claim_id": "PC-1",
-  "status": "SUBMITTED",
-  "flags": [],
-  "estimated_payable_inr": 6750,
-  "missing_documents": [],
-  "notifications": ["ACK"]
-}
+{"ok": true}
 ```
 
-Supporting endpoints: `GET /api/health`, `GET /api/meta`, `GET /api/garages`,
-claim chat (`GET/POST /api/customer/claims/{id}/messages`,
-`GET/POST /api/ops/claims/{id}/messages`),
-`POST /api/customer/claims/{id}/withdraw`,
-`POST /api/customer/claims/{id}/renewal-reminder`,
-`GET /api/ops/renewal-reminders`, `POST /api/admin/reset` (restores the 13
-seed claims), and `POST /api/admin/run-sla` (Phase 2 stub that keeps the
-contract endpoint live).
+#### `POST /api/claims`
 
-The contract response shape is unchanged:
-`claim_id`, `status`, `flags`, `estimated_payable_inr`, `missing_documents`,
-`notifications`.
+Auth: none  
+Request body: `{"claim_id": "PC-1", "policy_no": "MP-1006", "claim_type": "accident", "incident_date": "2026-12-01", "reported_at": "2026-12-01T20:00:00", "garage_id": "G-01", "description": "Reversed into a pole; rear bumper cracked.", "declarations": {"driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false, "cause": "collision"}, "documents_submitted": ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"], "estimate": [{"item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000}, {"item": "Paint", "part_type": "paint", "amount_inr": 3000}, {"item": "Labour", "part_type": "labour", "amount_inr": 2000}]}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/claims -H "Content-Type: application/json" -d '{"claim_id": "PC-1", "policy_no": "MP-1006", "claim_type": "accident", "incident_date": "2026-12-01", "reported_at": "2026-12-01T20:00:00", "garage_id": "G-01", "description": "Reversed into a pole; rear bumper cracked.", "declarations": {"driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false, "cause": "collision"}, "documents_submitted": ["RC", "DRIVING_LICENCE", "REPAIR_ESTIMATE", "PHOTOS"], "estimate": [{"item": "Rear bumper", "part_type": "plastic", "amount_inr": 7000}, {"item": "Paint", "part_type": "paint", "amount_inr": 3000}, {"item": "Labour", "part_type": "labour", "amount_inr": 2000}]}'
+```
+Response `200`:
+```json
+{"claim_id": "PC-1", "status": "FAST_TRACK_APPROVED", "flags": [], "estimated_payable_inr": 6750, "missing_documents": [], "notifications": ["ACK", "APPROVED"]}
+```
+
+#### `POST /api/admin/run-sla`
+
+Auth: none  
+Request body: `{"now": "2026-12-12T18:00:00"}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/admin/run-sla -H "Content-Type: application/json" -d '{"now": "2026-12-12T18:00:00"}'
+```
+Response `200`:
+```json
+{"actions": [{"claim_id": "CL-0111", "action": "REMINDER_SENT"}, {"claim_id": "CL-0113", "action": "AUTO_CLOSED"}, {"claim_id": "CL-0115", "action": "SLA_BREACH"}]}
+```
+
+### Public
+
+#### `GET /api/health`
+
+Auth: none  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/health
+```
+Response `200`:
+```json
+{"ok": true, "policies": 12, "engine_version": "phase1-1.0"}
+```
+
+#### `GET /api/meta`
+
+Auth: none  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/meta
+```
+Response `200`:
+```json
+{"claim_types": [{"value": "accident", "label": "Accident or collision", "documents": [{"code": "RC", "label": "Registration certificate (RC)"}]}], "part_types": ["plastic"], "causes": ["collision"], "statuses": [{"value": "SUBMITTED", "label": "Submitted"}], "transitions": {"SUBMITTED": ["DOCS_PENDING"], "DOCS_PENDING": ["SUBMITTED"], "MANUAL_REVIEW": ["SUBMITTED"], "SENIOR_REVIEW": ["MANUAL_REVIEW"], "...": "..."}, "doc_labels": {"RC": "Registration certificate (RC)", "DRIVING_LICENCE": "Driving licence", "REPAIR_ESTIMATE": "Repair estimate", "PHOTOS": "Photos of the damage", "...": "..."}, "claim_type_labels": {"accident": "Accident or collision", "theft": "Theft", "flood": "Flood or water damage", "glass": "Glass or windshield"}, "deductible_inr": 1000, "ops_uses_key": true}
+```
+
+#### `GET /api/garages`
+
+Auth: none  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/garages
+```
+Response `200`:
+```json
+{"items": [{"garage_id": "G-10", "name": "SG Highway Car Point", "city": "Ahmedabad", "network": 1}]}
+```
+
+### Customer
+
+#### `GET /api/customer/samples`
+
+Auth: none  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/customer/samples
+```
+Response `200`:
+```json
+{"items": [{"policy_no": "MP-1001", "reg_no": "KA-01-AB-1234", "holder_first_name": "Arjun", "vehicle": "Hyundai i20", "...": "..."}]}
+```
+
+#### `POST /api/customer/session`
+
+Auth: none  
+Request body: `{"policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788"}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/session -H "Content-Type: application/json" -d '{"policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788"}'
+```
+Response `200`:
+```json
+{"token": "<signed token>", "policy": {"policy_no": "MP-1011", "holder_first_name": "Manoj", "city": "Ahmedabad", "vehicle": {"make_model": "Maruti Dzire", "reg_no": "GJ-01-WX-7788", "first_registration_date": "2020-04-22"}, "...": "..."}}
+```
+
+#### `GET /api/customer/me`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/customer/me -H "Authorization: Bearer $TOKEN"
+```
+Response `200`:
+```json
+{"policy": {"policy_no": "MP-1011", "holder_first_name": "Manoj", "city": "Ahmedabad", "vehicle": {"make_model": "Maruti Dzire", "reg_no": "GJ-01-WX-7788", "first_registration_date": "2020-04-22"}, "...": "..."}}
+```
+
+#### `GET /api/customer/policy`
+
+Auth: none  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/customer/policy?policy_no=MP-1011
+```
+Response `200`:
+```json
+{"found": true, "summary": {"policy_no": "MP-1011", "holder_first_name": "Manoj", "vehicle": "Maruti Dzire", "city": "Ahmedabad", "...": "..."}, "requires_reg_no": true}
+```
+
+#### `POST /api/customer/preview`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "declarations": {"cause": "collision", "driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false}, "documents_submitted": ["RC"], "estimate": [{"item": "windshield", "part_type": "glass", "amount_inr": 12000}]}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/preview -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "declarations": {"cause": "collision", "driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false}, "documents_submitted": ["RC"], "estimate": [{"item": "windshield", "part_type": "glass", "amount_inr": 12000}]}'
+```
+Response `200`:
+```json
+{"policy_no": "MP-1011", "coverage": {"active_on_incident": true, "exclusions": [], "reasons": []}, "payout": {"gross_estimate_inr": 12000, "depreciation_inr": 0, "zero_dep_applied": false, "zero_dep_available": false, "...": "..."}, "missing_documents": ["DRIVING_LICENCE"], "ncb": {"percent": 45, "at_stake_inr": 3825, "advisory": false}, "zero_dep_exhausted": false, "ready_to_submit": false, "invalid": false}
+```
+
+#### `POST /api/customer/claims`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "declarations": {"cause": "collision", "driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false}, "documents_submitted": ["RC"], "estimate": [{"item": "windshield", "part_type": "glass", "amount_inr": 12000}]}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "declarations": {"cause": "collision", "driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false}, "documents_submitted": ["RC"], "estimate": [{"item": "windshield", "part_type": "glass", "amount_inr": 12000}]}'
+```
+Response `200`:
+```json
+{"blocked": false, "claim": {"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "...": "..."}}
+```
+
+#### `POST /api/customer/intake`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "declarations": {"cause": "collision", "driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": true}, "documents_submitted": ["RC"], "estimate": [{"item": "windshield", "part_type": "glass", "amount_inr": 12000}]}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/intake -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "declarations": {"cause": "collision", "driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": true}, "documents_submitted": ["RC"], "estimate": [{"item": "windshield", "part_type": "glass", "amount_inr": 12000}]}'
+```
+Response `200`:
+```json
+{"intake": {"intake_id": "IN-A1F2A7", "policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788", "claim_type": "accident", "...": "..."}}
+```
+
+#### `GET /api/customer/claims`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/customer/claims -H "Authorization: Bearer $TOKEN"
+```
+Response `200`:
+```json
+{"items": [{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "...": "..."}]}
+```
+
+#### `GET /api/customer/claims/{claim_id}`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/customer/claims/CL-0117 -H "Authorization: Bearer $TOKEN"
+```
+Response `200`:
+```json
+{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "status": "DOCS_PENDING", "status_updated_at": "2026-12-12T15:53:06", "created_at": "2026-12-12T15:53:06", "last_customer_activity_at": "2026-12-12T15:53:06", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 11000, "...": "..."}
+```
+
+#### `POST /api/customer/claims/{claim_id}/documents`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"doc_type": "DRIVING_LICENCE"}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/CL-0117/documents -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"doc_type": "DRIVING_LICENCE"}'
+```
+Response `200`:
+```json
+{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "status": "DOCS_PENDING", "status_updated_at": "2026-12-12T15:53:06", "created_at": "2026-12-12T15:53:06", "last_customer_activity_at": "2026-12-12T15:53:06", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 11000, "...": "..."}
+```
+
+#### `POST /api/customer/claims/{claim_id}/documents/upload`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: multipart form: `doc_type`, `file` (jpg, png or pdf, up to 5 MB)
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/CL-0117/documents/upload -H "Authorization: Bearer $TOKEN" -F doc_type=PHOTOS -F file=@car.png
+```
+Response `200`:
+```json
+{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "status": "DOCS_PENDING", "status_updated_at": "2026-12-12T15:53:06", "created_at": "2026-12-12T15:53:06", "last_customer_activity_at": "2026-12-12T15:53:06", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 11000, "...": "..."}
+```
+
+#### `POST /api/customer/claims/{claim_id}/estimate`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"lines": [{"item": "windshield", "part_type": "glass", "amount_inr": 14000}]}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/CL-0117/estimate -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"lines": [{"item": "windshield", "part_type": "glass", "amount_inr": 14000}]}'
+```
+Response `200`:
+```json
+{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "status": "FAST_TRACK_APPROVED", "status_updated_at": "2026-12-12T15:53:06", "created_at": "2026-12-12T15:53:06", "last_customer_activity_at": "2026-12-12T15:53:06", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 13000, "...": "..."}
+```
+
+#### `POST /api/customer/claims/{claim_id}/messages`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"body": "Any update?"}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/CL-0117/messages -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"body": "Any update?"}'
+```
+Response `200`:
+```json
+{"id": 1, "claim_id": "CL-0117", "sender": "customer", "body": "Any update?", "created_at": "2026-12-12T15:53:06", "read_by_ops_at": null, "read_by_customer_at": null}
+```
+
+#### `GET /api/customer/claims/{claim_id}/messages`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/customer/claims/CL-0117/messages -H "Authorization: Bearer $TOKEN"
+```
+Response `200`:
+```json
+{"items": [{"id": 1, "claim_id": "CL-0117", "sender": "customer", "body": "Any update?", "...": "..."}]}
+```
+
+#### `POST /api/customer/claims/{claim_id}/renewal-reminder`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"opt_in": true}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/CL-0117/renewal-reminder -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"opt_in": true}'
+```
+Response `200`:
+```json
+{"opted_in": true, "reminder": {"id": 1, "policy_no": "MP-1011", "kind": "ZERO_DEP", "source_claim_id": "CL-0117", "...": "..."}}
+```
+
+### Ops
+
+#### `GET /api/ops/me`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/me -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"ok": true}
+```
+
+#### `GET /api/ops/garages`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/garages -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"items": [{"garage_id": "G-10", "name": "SG Highway Car Point", "city": "Ahmedabad", "network": 1}]}
+```
+
+#### `GET /api/ops/summary`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/summary -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"counts": {"ALL": 15, "SUBMITTED": 0, "DOCS_PENDING": 3, "MANUAL_REVIEW": 1, "...": "..."}, "buckets": {"ALL": 15, "A": 4, "B": 2, "C": 0, "...": "..."}, "total": 15, "needs_action": 3, "intake_new": 1, "intake_total": 1}
+```
+
+#### `GET /api/ops/claims`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/claims -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"items": [{"claim_id": "PC-1", "policy_no": "MP-1006", "claim_type": "accident", "incident_date": "2026-12-01", "...": "..."}], "counts": {"ALL": 15, "SUBMITTED": 0, "DOCS_PENDING": 3, "MANUAL_REVIEW": 1, "...": "..."}, "buckets": {"ALL": 15, "A": 4, "B": 2, "C": 0, "...": "..."}, "bucket_counts": {"ALL": 15, "A": 4, "B": 2, "C": 0, "...": "..."}, "total": 15}
+```
+
+#### `GET /api/ops/claims/{claim_id}`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/claims/CL-0117 -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "status": "FAST_TRACK_APPROVED", "status_updated_at": "2026-12-12T15:53:06", "created_at": "2026-12-12T15:53:06", "last_customer_activity_at": "2026-12-12T15:53:06", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 13000, "...": "..."}
+```
+
+#### `POST /api/ops/claims/{claim_id}/nudge`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/ops/claims/CL-0111/nudge -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"claim_id": "CL-0111", "policy_no": "MP-1010", "claim_type": "accident", "incident_date": "2026-11-20", "reported_at": "2026-12-08T10:00:00", "garage_id": "G-01", "description": "Hit a speed breaker hard, front bumper and fog lamp broken.", "status": "DOCS_PENDING", "status_updated_at": "2026-12-08T10:00:00", "created_at": "2026-12-08T10:00:00", "last_customer_activity_at": "2026-12-08T10:00:00", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 16500, "...": "..."}
+```
+
+#### `POST /api/ops/claims/{claim_id}/estimate`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: `{"lines": [{"item": "windshield", "part_type": "glass", "amount_inr": 13000}]}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/ops/claims/CL-0117/estimate -H "X-Ops-Key: ops-demo" -H "Content-Type: application/json" -d '{"lines": [{"item": "windshield", "part_type": "glass", "amount_inr": 13000}]}'
+```
+Response `200`:
+```json
+{"claim_id": "CL-0117", "policy_no": "MP-1011", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "garage_id": "G-10", "description": "Windshield cracked", "status": "FAST_TRACK_APPROVED", "status_updated_at": "2026-12-12T15:53:06", "created_at": "2026-12-12T15:53:06", "last_customer_activity_at": "2026-12-12T15:53:06", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 12000, "...": "..."}
+```
+
+#### `POST /api/ops/claims/{claim_id}/messages`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: `{"body": "We are checking it."}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/ops/claims/CL-0117/messages -H "X-Ops-Key: ops-demo" -H "Content-Type: application/json" -d '{"body": "We are checking it."}'
+```
+Response `200`:
+```json
+{"id": 2, "claim_id": "CL-0117", "sender": "ops", "body": "We are checking it.", "created_at": "2026-12-12T15:53:07", "read_by_ops_at": null, "read_by_customer_at": null}
+```
+
+#### `GET /api/ops/claims/{claim_id}/messages`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/claims/CL-0117/messages -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"items": [{"id": 1, "claim_id": "CL-0117", "sender": "customer", "body": "Any update?", "...": "..."}]}
+```
+
+#### `PATCH /api/ops/claims/{claim_id}`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: `{"status": "APPROVED", "note": "Checked documents"}`
+
+Example:
+```bash
+curl -X PATCH http://localhost:8000/api/ops/claims/CL-0115 -H "X-Ops-Key: ops-demo" -H "Content-Type: application/json" -d '{"status": "APPROVED", "note": "Checked documents"}'
+```
+Response `200`:
+```json
+{"claim_id": "CL-0115", "policy_no": "MP-1002", "claim_type": "accident", "incident_date": "2026-11-18", "reported_at": "2026-11-19T12:00:00", "garage_id": "G-03", "description": "Collision at a junction, front grille and bonnet damaged.", "status": "APPROVED", "status_updated_at": "2026-12-12T15:53:07", "created_at": "2026-11-19T12:00:00", "last_customer_activity_at": "2026-11-19T12:00:00", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 21600, "...": "..."}
+```
+
+#### `GET /api/ops/renewal-reminders`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/renewal-reminders -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"items": [{"id": 1, "policy_no": "MP-1011", "kind": "ZERO_DEP", "source_claim_id": "CL-0117", "...": "..."}]}
+```
+
+#### `GET /api/ops/intakes`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/intakes -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"items": [{"intake_id": "IN-A1F2A7", "policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788", "claim_type": "accident", "...": "..."}]}
+```
+
+#### `GET /api/ops/intakes/{intake_id}`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: none
+
+Example:
+```bash
+curl -X GET http://localhost:8000/api/ops/intakes/IN-A1F2A7 -H "X-Ops-Key: ops-demo"
+```
+Response `200`:
+```json
+{"intake_id": "IN-A1F2A7", "policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "declarations_json": "{\"driver_had_valid_licence\": true, \"alcohol_involved\": fa...", "garage_id": "G-10", "description": "Windshield cracked", "reason_code": "EXCLUSION", "reason_text": "The private car was being used commercially.", "payload_json": "{\"claim_type\": \"accident\", \"incident_date\": \"2026-12-12\",...", "created_at": "2026-12-12T15:53:06", "ops_state": "NEW", "...": "..."}
+```
+
+#### `PATCH /api/ops/intakes/{intake_id}`
+
+Auth: `X-Ops-Key: ops-demo`  
+Request body: `{"ops_state": "REVIEWED", "ops_note": "Called customer"}`
+
+Example:
+```bash
+curl -X PATCH http://localhost:8000/api/ops/intakes/IN-A1F2A7 -H "X-Ops-Key: ops-demo" -H "Content-Type: application/json" -d '{"ops_state": "REVIEWED", "ops_note": "Called customer"}'
+```
+Response `200`:
+```json
+{"intake_id": "IN-A1F2A7", "policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788", "claim_type": "accident", "incident_date": "2026-12-12", "reported_at": "2026-12-12T15:00:00", "declarations_json": "{\"driver_had_valid_licence\": true, \"alcohol_involved\": fa...", "garage_id": "G-10", "description": "Windshield cracked", "reason_code": "EXCLUSION", "reason_text": "The private car was being used commercially.", "payload_json": "{\"claim_type\": \"accident\", \"incident_date\": \"2026-12-12\",...", "created_at": "2026-12-12T15:53:06", "ops_state": "REVIEWED", "...": "..."}
+```
+
+### Customer decisions
+
+#### `POST /api/customer/claims/{claim_id}/decision`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: `{"choice": "PROCEED"}`
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/PC-7/decision -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d '{"choice": "PROCEED"}'
+```
+Response `200`:
+```json
+{"claim_id": "PC-7", "policy_no": "MP-1011", "claim_type": "glass", "incident_date": "2026-10-25", "reported_at": "2026-10-25T09:30:00", "garage_id": "G-10", "description": "Small crack in the windshield from a stone.", "status": "FAST_TRACK_APPROVED", "status_updated_at": "2026-12-12T15:53:07", "created_at": "2026-12-12T15:53:07", "last_customer_activity_at": "2026-12-12T15:53:07", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 3300, "...": "..."}
+```
+
+#### `POST /api/customer/claims/{claim_id}/withdraw`
+
+Auth: `Authorization: Bearer <token>`  
+Request body: none
+
+Example:
+```bash
+curl -X POST http://localhost:8000/api/customer/claims/PC-7/withdraw -H "Authorization: Bearer $TOKEN"
+```
+Response `200`:
+```json
+{"claim_id": "PC-7", "policy_no": "MP-1011", "claim_type": "glass", "incident_date": "2026-10-25", "reported_at": "2026-10-25T09:30:00", "garage_id": "G-10", "description": "Small crack in the windshield from a stone.", "status": "WITHDRAWN", "status_updated_at": "2026-12-12T15:53:07", "created_at": "2026-12-12T15:53:07", "last_customer_activity_at": "2026-12-12T15:53:07", "new_activity": false, "unread_messages": 0, "estimated_payable_inr": 3300, "...": "..."}
+```
+
+## Level 3
+
+Not included in this submission. The option I chose is **3B, the claims reviewer copilot**, because a person checks every suggestion before anything happens.
+
+## What's done, what isn't
+
+**Done:** customer app, ops app, shared backend, triage rules R1-R8, flags, payout, outbox notifications, SLA job (hourly and on demand), judging API.
+
+**Not done:** no real email or SMS; demo-level login; uploaded files are open to anyone with the link; SLA breach alerts repeat on each run; ops-approved claims still show under "Needs decision"; Level 3 is not included.
 
 ## Data, resets, and tests
 
@@ -177,9 +672,8 @@ The contract response shape is unchanged:
 - `backend/tests/features_e2e.py` covers Phase 1.1: chat + unread counts, late
   documents, withdrawal, renewal reminders, custom garages, reset fidelity, and
   the unchanged contract shape.
-- `npm run check` runs the supplied practice harness. It targets the Phase 2
-  SLA/automation contract, so treat it as a forward-looking sanity check rather
-  than the Phase 1 acceptance gate.
+- `npm run check` runs the supplied practice harness against the running API
+  (all 7 practice claims match).
 
 ## Repository layout
 
