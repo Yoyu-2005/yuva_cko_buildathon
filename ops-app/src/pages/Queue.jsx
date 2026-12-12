@@ -11,13 +11,17 @@ export default function Queue() {
   const [data, setData] = useState(null)
   const [status, setStatus] = useState('ALL')
   const [claimType, setClaimType] = useState('ALL')
-  const [sort, setSort] = useState('newest')
+  const [sort, setSort] = useState('activity')
   const [search, setSearch] = useState('')
   const [debounced, setDebounced] = useState('')
   const [error, setError] = useState('')
+  const [reminders, setReminders] = useState([])
 
   useEffect(() => {
     ops('/api/ops/summary').then(setSummary).catch(() => {})
+    ops('/api/ops/renewal-reminders')
+      .then((res) => setReminders(res.items || []))
+      .catch(() => {})
   }, [])
 
   useEffect(() => {
@@ -54,7 +58,10 @@ export default function Queue() {
         <div>
           <span className="eyebrow">Claims queue</span>
           <h1>Everything in flight</h1>
-          <p className="muted">Newest first. Claims with missing documents are flagged.</p>
+          <p className="muted">
+            Recent customer activity first. Claims with unread messages or missing documents are
+            flagged.
+          </p>
         </div>
         <div className="refresh-note">
           <Icon name="clock" size={15} /> Auto-refreshes on action
@@ -131,6 +138,7 @@ export default function Queue() {
             <option value="glass">Glass</option>
           </select>
           <select value={sort} onChange={(event) => setSort(event.target.value)}>
+            <option value="activity">Recent customer activity</option>
             <option value="newest">Newest</option>
             <option value="oldest">Oldest</option>
             <option value="sla">Oldest status change</option>
@@ -173,7 +181,14 @@ export default function Queue() {
                   <tr key={claim.claim_id} onClick={() => navigate(`/claims/${claim.claim_id}`)}>
                     <td>
                       <Link className="row-link" to={`/claims/${claim.claim_id}`}>
-                        <strong>{claim.claim_id}</strong>
+                        <span className="claim-id-line">
+                          <strong>{claim.claim_id}</strong>
+                          {claim.unread_messages > 0 && (
+                            <span className="unread-badge">
+                              <Icon name="chat" size={11} /> {claim.unread_messages}
+                            </span>
+                          )}
+                        </span>
                         <span className="muted">{claim.claim_type_label}</span>
                       </Link>
                     </td>
@@ -192,6 +207,11 @@ export default function Queue() {
                     <td>
                       <div className="cell-stack">
                         <StatusChip status={claim.status} />
+                        {claim.new_activity && (
+                          <span className="activity-chip">
+                            <Icon name="chat" size={11} /> New activity
+                          </span>
+                        )}
                         {claim.missing_documents?.length > 0 && (
                           <span className="doc-flag">
                             <Icon name="doc" size={12} /> {claim.missing_documents.length} missing
@@ -216,6 +236,26 @@ export default function Queue() {
           </div>
         )}
       </div>
+
+      <section className="panel renewal-panel">
+        <div className="panel-head">
+          <h2>Renewal reminders</h2>
+          <span className="muted small">{reminders.length} active</span>
+        </div>
+        {reminders.length === 0 ? (
+          <p className="muted">No active renewal reminders yet.</p>
+        ) : (
+          <ul className="renewal-list">
+            {reminders.map((reminder) => (
+              <li key={reminder.id}>
+                <strong>{reminder.policy_no}</strong>
+                <span>{reminder.holder_first_name || '—'}</span>
+                <span className="muted">due {formatDate(reminder.due_date)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </div>
   )
 }

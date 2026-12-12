@@ -12,6 +12,7 @@ const STATUS_LABELS = {
   REJECTED: 'Rejected',
   SETTLED: 'Settled',
   AUTO_CLOSED: 'Auto closed',
+  WITHDRAWN: 'Withdrawn',
 }
 
 const TONE = {
@@ -26,6 +27,7 @@ const TONE = {
   REJECT_RECOMMENDED: 'red',
   REJECTED: 'red',
   AUTO_CLOSED: 'grey',
+  WITHDRAWN: 'grey',
 }
 
 export const STATUS_LIST = Object.keys(STATUS_LABELS)
@@ -102,6 +104,12 @@ export function Icon({ name, size = 18 }) {
       <>
         <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3z" />
         <path d="M9 12l2 2 4-4" />
+      </>
+    ),
+    chat: (
+      <>
+        <path d="M4 5h16v11H9l-5 4z" />
+        <path d="M8 9h8M8 12.5h5" />
       </>
     ),
   }

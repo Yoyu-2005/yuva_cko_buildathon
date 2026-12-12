@@ -27,6 +27,9 @@ export default function ClaimDetail() {
   const [note, setNote] = useState('')
   const [amount, setAmount] = useState('')
   const [saving, setSaving] = useState(false)
+  const [messages, setMessages] = useState([])
+  const [messageBody, setMessageBody] = useState('')
+  const [sendingMessage, setSendingMessage] = useState(false)
 
   async function refresh() {
     const data = await ops(`/api/ops/claims/${id}`)
@@ -35,9 +38,13 @@ export default function ClaimDetail() {
   }
 
   useEffect(() => {
-    Promise.all([refresh(), fetch('/api/meta').then((res) => res.json()).then(setMeta)]).catch(
-      (err) => setError(err.message),
-    )
+    Promise.all([
+      refresh(),
+      fetch('/api/meta').then((res) => res.json()).then(setMeta),
+      ops(`/api/ops/claims/${id}/messages`)
+        .then((res) => setMessages(res.items || []))
+        .catch(() => {}),
+    ]).catch((err) => setError(err.message))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id])
 
@@ -79,6 +86,26 @@ export default function ClaimDetail() {
       setError(err.message)
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function sendMessage(event) {
+    event.preventDefault()
+    if (!messageBody.trim()) return
+    setSendingMessage(true)
+    setError('')
+    try {
+      const message = await ops(`/api/ops/claims/${id}/messages`, {
+        method: 'POST',
+        body: { body: messageBody },
+      })
+      setMessages((prev) => [...prev, message])
+      setMessageBody('')
+      setFlash('Message sent to the customer.')
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSendingMessage(false)
     }
   }
 
@@ -176,7 +203,19 @@ export default function ClaimDetail() {
               <div>
                 <span>Garage</span>
                 <strong>
-                  {claim.garage ? `${claim.garage.name} · ${claim.garage.city}` : 'Not selected'}
+                  {claim.garage ? (
+                    claim.garage.custom ? (
+                      <>
+                        {claim.garage.name}
+                        <span className="inline-badge">Customer-provided</span>
+                        <span className="out-badge">Out of network</span>
+                      </>
+                    ) : (
+                      `${claim.garage.name} · ${claim.garage.city}`
+                    )
+                  ) : (
+                    'Not selected'
+                  )}
                 </strong>
               </div>
               <div>
@@ -202,6 +241,11 @@ export default function ClaimDetail() {
             <div className="doc-grid">
               {requiredDocs.map((doc) => {
                 const present = submitted.has(doc.code)
+                const docRow = (claim.documents || []).find((item) => item.doc_type === doc.code)
+                const addedAfterFiling =
+                  docRow?.uploaded_at &&
+                  claim.created_at &&
+                  docRow.uploaded_at > claim.created_at
                 return (
                   <div className={`doc-cell ${present ? 'present' : ''}`} key={doc.code}>
                     <span className="doc-state">
@@ -210,6 +254,7 @@ export default function ClaimDetail() {
                     <span>
                       <strong>{doc.label}</strong>
                       <small>{present ? 'On file' : 'Missing'}</small>
+                      {addedAfterFiling && <span className="added-tag">Added after filing</span>}
                     </span>
                   </div>
                 )
@@ -280,6 +325,47 @@ export default function ClaimDetail() {
                 <p>{claim.decision_reason}</p>
               </div>
             )}
+          </section>
+
+          <section className="panel">
+            <div className="panel-head">
+              <h2>Messages</h2>
+              <span className="muted small">Private with the customer</span>
+            </div>
+            <div className="chat-thread ops-chat">
+              {messages.length === 0 ? (
+                <p className="muted chat-empty">No messages yet. Start the conversation.</p>
+              ) : (
+                messages.map((message) => (
+                  <div
+                    key={message.id}
+                    className={`chat-bubble ${message.sender === 'ops' ? 'mine' : 'theirs'}`}
+                  >
+                    <span className="chat-meta">
+                      {message.sender === 'ops' ? 'Ops' : 'Customer'} ·{' '}
+                      {formatDateTime(message.created_at)}
+                    </span>
+                    <p>{message.body}</p>
+                  </div>
+                ))
+              )}
+            </div>
+            <form className="chat-form" onSubmit={sendMessage}>
+              <textarea
+                rows={2}
+                maxLength={2000}
+                value={messageBody}
+                onChange={(event) => setMessageBody(event.target.value)}
+                placeholder="Reply to the customer…"
+              />
+              <button
+                type="submit"
+                className="button primary small"
+                disabled={sendingMessage || !messageBody.trim()}
+              >
+                {sendingMessage ? 'Sending…' : 'Send'}
+              </button>
+            </form>
           </section>
 
           <section className="panel">
