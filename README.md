@@ -99,6 +99,25 @@ flowchart LR
    line-by-line breakdown and an NCB advisory when the claim would cost more
    than it pays.
 
+## Phase 1.1 additions
+
+- **Private claim chat.** Customer and ops exchange messages on the claim
+  itself, with unread badges in the ops queue. Messages are never mixed into
+  the notifications outbox.
+- **Add documents after filing.** Tracking shows an "Add document" action only
+  for required documents that are still missing, and tags anything uploaded
+  after the claim was created as "Added after filing".
+- **Customer withdrawal.** Before settlement, the customer can withdraw an
+  active claim from tracking. The confirmation shows the payout given up and
+  the no-claim bonus preserved; ops cannot set `WITHDRAWN`.
+- **Zero-dep transparency + renewal reminders.** When depreciation reduces a
+  payout because the policy has no zero-dep cover (or the add-on is exhausted),
+  the breakdown says so in exact rupees and offers a one-tap renewal reminder
+  that appears in the ops console.
+- **Customer-provided garages.** A network garage or an "Other garage" with
+  name/address/phone. Custom garages are snapshotted on the claim as
+  out-of-network and never written to the garage master.
+
 ## API contract
 
 `POST /api/claims` and `/api/admin/*` are unauthenticated by design and never
@@ -134,15 +153,30 @@ POST /api/claims
 ```
 
 Supporting endpoints: `GET /api/health`, `GET /api/meta`, `GET /api/garages`,
-`POST /api/admin/reset` (restores the 13 seed claims), and
-`POST /api/admin/run-sla` (Phase 2 stub that keeps the contract endpoint live).
+claim chat (`GET/POST /api/customer/claims/{id}/messages`,
+`GET/POST /api/ops/claims/{id}/messages`),
+`POST /api/customer/claims/{id}/withdraw`,
+`POST /api/customer/claims/{id}/renewal-reminder`,
+`GET /api/ops/renewal-reminders`, `POST /api/admin/reset` (restores the 13
+seed claims), and `POST /api/admin/run-sla` (Phase 2 stub that keeps the
+contract endpoint live).
+
+The contract response shape is unchanged:
+`claim_id`, `status`, `flags`, `estimated_payable_inr`, `missing_documents`,
+`notifications`.
 
 ## Data, resets, and tests
 
-- Data lives in `backend/var/` and survives restarts.
-- `POST /api/admin/reset` reseeds both databases, clears uploads, and restores
-  the 13 seed claims with their original statuses and counters.
+- Data lives in `backend/var/` and survives restarts. The whole directory is
+  ignored by git because SQLite WAL (`-wal`/`-shm`) files live alongside the
+  database.
+- `POST /api/admin/reset` reseeds both databases, clears uploads, wipes chat and
+  renewal reminders, and restores the 13 seed claims with their original
+  statuses and counters.
 - `backend/tests/e2e.py` walks the Phase 1 flows against a running API.
+- `backend/tests/features_e2e.py` covers Phase 1.1: chat + unread counts, late
+  documents, withdrawal, renewal reminders, custom garages, reset fidelity, and
+  the unchanged contract shape.
 - `npm run check` runs the supplied practice harness. It targets the Phase 2
   SLA/automation contract, so treat it as a forward-looking sanity check rather
   than the Phase 1 acceptance gate.

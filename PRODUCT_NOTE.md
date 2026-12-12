@@ -110,6 +110,31 @@ change writes an audit entry and a customer-visible notification.
 - Ops login explains the shared passcode model and keeps the key in
   `sessionStorage`.
 
+## Phase 1.1 additions
+
+These extend the same claim without changing the contract endpoint or the
+policy master.
+
+- **Private chat.** Each claim has a message thread between the customer and the
+  claims desk. Reading a thread marks the other side's messages read; the ops
+  queue shows how many customer messages are unseen. Chat writes an audit entry
+  per message but never a notification.
+- **Late documents.** The tracking page exposes "Add document" only for required
+  documents that are still missing. A document uploaded or marked after filing
+  is tagged "Added after filing", and customer activity moves the claim back to
+  the top of the ops queue.
+- **Withdrawal.** A customer can withdraw a `SUBMITTED`, `MANUAL_REVIEW`,
+  `FAST_TRACK_APPROVED`, or `APPROVED` claim before settlement. The dialog
+  states the payout forgone and the no-claim bonus preserved; the audit entry
+  records both amounts. Withdrawal is never available to ops.
+- **Zero-dep transparency.** When depreciation reduces a payout and zero-dep was
+  not applied, the breakdown explains it in exact rupees: either the policy has
+  no add-on, or the add-on is exhausted. The first case offers a renewal
+  reminder, stored once per policy and surfaced in the ops console.
+- **Customer-provided garage.** Besides network garages, the wizard accepts an
+  "Other garage" name/address/phone. The claim snapshots it as out-of-network
+  (`garage_id` stays `NULL`) and never inserts anything into the garage master.
+
 ## Explicitly out of scope for Phase 1
 
 - Full R1–R8 rules persistence and configurable policy rules

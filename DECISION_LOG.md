@@ -207,6 +207,55 @@ audit trail. Status changes live in a sticky right-hand panel.
 **Rejected:** A modal-driven action flow. Reviewers work down a queue; keeping
 the decision controls visible while reading evidence is faster.
 
+## Phase 1.1 decisions
+
+### Chat is its own table, separate from notifications
+
+**Decision:** `claim_messages` stores private customer/ops messages with
+per-side read timestamps. Reading a thread marks the other side's messages read;
+the ops queue counts unread customer messages. Each message writes an audit
+event. Messages never create notification rows.
+
+**Rejected:** Reusing the notifications outbox for chat. Notifications are
+one-way, customer-facing events; a conversation needs authorship, read state,
+and an ops-side inbox. Keeping them separate also preserves the rule that the
+contract endpoint's outbox is untouched by filing.
+
+### Withdrawal is a status, customer-only
+
+**Decision:** `WITHDRAWN` is a terminal status reachable only through
+`POST /api/customer/claims/{id}/withdraw` from `SUBMITTED`, `MANUAL_REVIEW`,
+`FAST_TRACK_APPROVED`, or `APPROVED`. It is removed from the ops transition list
+and rejected by the shared status updater. The audit entry records both the
+payout forgone and the no-claim bonus preserved.
+
+**Rejected:** Letting ops withdraw on the customer's behalf. The product rule is
+that withdrawal is the customer's decision; keeping it off the ops panel avoids
+a silent reversal of a filed claim.
+
+### Renewal reminders are one row per policy and kind
+
+**Decision:** `renewal_reminders` is keyed by `(policy_no, kind)`, with the due
+date taken from the policy snapshot. Opting in is idempotent: one
+`RENEWAL_REMINDER_SET` notification and audit entry when the reminder becomes
+active. Dismissing sets `DISMISSED`; opting in again reactivates the same row.
+
+**Rejected:** One reminder per claim. The reminder is about the policy renewal,
+not the individual incident, so two claims on one policy should not create
+duplicate renewal prompts.
+
+### Custom garages live only on the claim snapshot
+
+**Decision:** A customer-provided garage is validated in `validate_payload`
+(name required, loose phone, optional address), stored in
+`garage_snapshot_json` with `garage_id = NULL` and `{"custom": true,
+"network": false}`, and never written to `garages`. If both `garage_id` and a
+custom garage are sent, the custom garage wins.
+
+**Rejected:** Inserting customer garages into the master. The garage master is
+synthetic network data; letting free-text customer entries mutate it would blur
+the cashless-network boundary and pollute the lookup.
+
 ## Known trade-offs
 
 - The ops passcode and HMAC secret are demo defaults, not production secrets.
@@ -216,5 +265,6 @@ the decision controls visible while reading evidence is faster.
 - Uploaded files are stored on local disk and served from `/uploads`; no virus
   scanning, size quotas beyond the API check, or signed URLs.
 - Notifications are an outbox table, not a delivery integration.
-- SLA automation, reminders, and auto-close are stubbed for Phase 2; the
-  practice harness is not a Phase 1 gate.
+- SLA automation and auto-close are stubbed for Phase 2; renewal reminders are
+  stored and shown, but no message is actually delivered yet. The practice
+  harness is not a Phase 1 gate.
