@@ -1,0 +1,497 @@
+import { useEffect, useMemo, useState } from 'react'
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
+import { api, formatDate, formatDateTime, getToken, money } from '../api'
+import { Breakdown, Icon, Spinner, StatusChip } from '../ui'
+
+const CLOSED = ['REJECTED', 'SETTLED', 'AUTO_CLOSED']
+
+function stageIndex(status) {
+  if (status === 'SETTLED') return 3
+  if (['FAST_TRACK_APPROVED', 'APPROVED', 'REJECTED', 'AUTO_CLOSED'].includes(status)) return 2
+  if (
+    ['MANUAL_REVIEW', 'SENIOR_REVIEW', 'REJECT_RECOMMENDED', 'CUSTOMER_CONFIRMATION_PENDING'].includes(
+      status,
+    )
+  ) {
+    return 1
+  }
+  return 0
+}
+
+const STAGES = ['Filed', 'In review', 'Decision', 'Settled']
+
+export default function ClaimDetail() {
+  const { id } = useParams()
+  const navigate = useNavigate()
+  const [search] = useSearchParams()
+  const [claim, setClaim] = useState(null)
+  const [meta, setMeta] = useState(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState('')
+  const [justFiled, setJustFiled] = useState(search.get('filed') === '1')
+
+  async function refresh() {
+    const data = await api(`/api/customer/claims/${id}`)
+    setClaim(data)
+    return data
+  }
+
+  useEffect(() => {
+    if (!getToken()) {
+      navigate('/', { replace: true })
+      return
+    }
+    Promise.all([refresh(), api('/api/meta').then((res) => setMeta(res))]).catch((err) => {
+      setError(err.message)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, navigate])
+
+  const requiredDocs = useMemo(() => {
+    if (!meta || !claim) return []
+    const type = meta.claim_types.find((item) => item.value === claim.claim_type)
+    return type?.documents || []
+  }, [meta, claim])
+
+  const partTypes = useMemo(() => {
+    if (!meta || !claim) return []
+    if (claim.claim_type === 'theft') return ['total']
+    return meta.part_types.filter((part) => part !== 'total')
+  }, [meta, claim])
+
+  async function upload(docCode, file) {
+    if (!file) return
+    setBusy(docCode)
+    setError('')
+    try {
+      const data = new FormData()
+      data.append('doc_type', docCode)
+      data.append('file', file)
+      await api(`/api/customer/claims/${id}/documents/upload`, { method: 'POST', form: data })
+      await refresh()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function markReady(docCode) {
+    setBusy(docCode)
+    setError('')
+    try {
+      await api(`/api/customer/claims/${id}/documents`, {
+        method: 'POST',
+        body: { doc_type: docCode },
+      })
+      await refresh()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (error && !claim) {
+    return (
+      <div className="container narrow">
+        <div className="error-box">{error}</div>
+        <Link className="button ghost" to="/claims">
+          Back to my claims
+        </Link>
+      </div>
+    )
+  }
+
+  if (!claim) {
+    return (
+      <div className="container narrow center pad">
+        <Spinner />
+        <p className="muted">Loading your claim…</p>
+      </div>
+    )
+  }
+
+  const stage = stageIndex(claim.status)
+  const closed = CLOSED.includes(claim.status)
+  const amount = claim.approved_amount_inr ?? claim.estimated_payable_inr
+  const presentDocs = new Set((claim.documents || []).map((doc) => doc.doc_type))
+
+  return (
+    <div className="container detail">
+      {justFiled && (
+        <div className="success-banner">
+          <span className="success-icon">
+            <Icon name="check" size={20} />
+          </span>
+          <div>
+            <strong>Claim filed. We're on it.</strong>
+            <p>
+              {claim.status === 'DOCS_PENDING'
+                ? "Add the remaining documents below whenever you're ready."
+                : 'You can track every step here — no need to call us.'}
+            </p>
+          </div>
+          <button className="linkish" onClick={() => setJustFiled(false)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="detail-head">
+        <div>
+          <Link className="back-link" to="/claims">
+            <Icon name="back" size={16} /> All claims
+          </Link>
+          <div className="detail-title">
+            <h1>{claim.claim_id}</h1>
+            <StatusChip status={claim.status} />
+          </div>
+          <p className="muted">
+            {claim.claim_type_label} · {formatDate(claim.incident_date)} ·{' '}
+            {claim.garage?.name || 'No garage selected'}
+          </p>
+        </div>
+        <div className="detail-amount">
+          <span className="muted">{claim.status === 'SETTLED' ? 'Settled amount' : 'Estimated payout'}</span>
+          <strong>{money(amount)}</strong>
+        </div>
+      </div>
+
+      <ol className="flow">
+        {STAGES.map((label, index) => (
+          <li
+            key={label}
+            className={index < stage ? 'done' : index === stage ? 'current' : ''}
+          >
+            <span className="flow-dot">
+              {index < stage ? <Icon name="check" size={13} /> : index + 1}
+            </span>
+            <span>{label}</span>
+          </li>
+        ))}
+      </ol>
+
+      <div className="next-banner tone-amber">
+        <div className="next-icon">
+          <Icon name={claim.status === 'DOCS_PENDING' ? 'doc' : 'info'} size={20} />
+        </div>
+        <div>
+          <strong>What's next</strong>
+          <p>{claim.next_step}</p>
+        </div>
+      </div>
+
+      {error && <div className="error-box">{error}</div>}
+
+      <div className="detail-grid">
+        <div className="detail-main">
+          <section className="card">
+            <div className="card-head">
+              <div>
+                <h2>Documents</h2>
+                <p className="muted">Only the documents needed for this claim type are shown.</p>
+              </div>
+              <span className="progress-pill">
+                {presentDocs.size}/{requiredDocs.length || '—'} ready
+              </span>
+            </div>
+            <div className="doc-list">
+              {requiredDocs.map((doc) => {
+                const uploaded = (claim.documents || []).find((item) => item.doc_type === doc.code)
+                const isBusy = busy === doc.code
+                return (
+                  <div className={`doc-row ${uploaded ? 'has' : ''}`} key={doc.code}>
+                    <span className="doc-icon">
+                      <Icon name={uploaded ? 'check' : 'doc'} size={18} />
+                    </span>
+                    <div className="doc-main">
+                      <strong>{doc.label}</strong>
+                      <span className="muted">
+                        {uploaded?.file_name
+                          ? uploaded.file_name
+                          : uploaded
+                            ? 'Marked ready — attach a file if you have one'
+                            : 'Needed for this claim'}
+                      </span>
+                    </div>
+                    {!closed && (
+                      <div className="doc-actions">
+                        <label className={`button tiny ${uploaded ? 'ghost' : 'soft'}`}>
+                          {isBusy ? 'Uploading…' : uploaded?.file_name ? 'Replace' : 'Add file'}
+                          <input
+                            type="file"
+                            accept=".jpg,.jpeg,.png,.pdf"
+                            hidden
+                            disabled={isBusy}
+                            onChange={(event) => {
+                              upload(doc.code, event.target.files?.[0])
+                              event.target.value = ''
+                            }}
+                          />
+                        </label>
+                        {!uploaded && (
+                          <button
+                            type="button"
+                            className="button tiny ghost"
+                            disabled={isBusy}
+                            onClick={() => markReady(doc.code)}
+                          >
+                            I have it
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+
+          <EstimateCard
+            claim={claim}
+            meta={meta}
+            id={id}
+            partTypes={partTypes}
+            closed={closed}
+            onSaved={refresh}
+            setError={setError}
+          />
+
+          <section className="card">
+            <h2>Activity</h2>
+            <ul className="timeline">
+              {(claim.audit || []).map((event) => (
+                <li key={event.id}>
+                  <span className="timeline-dot" />
+                  <div>
+                    <strong>{describeEvent(event)}</strong>
+                    <span className="muted">{formatDateTime(event.created_at)}</span>
+                    {event.note && <p className="muted">{event.note}</p>}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        </div>
+
+        <aside className="detail-side">
+          <div className="card payout-card">
+            <h2>Payout preview</h2>
+            {claim.payout ? (
+              <Breakdown payout={claim.payout} ncb={claim.ncb} compact />
+            ) : (
+              <p className="muted">Add a repair estimate to see your payout.</p>
+            )}
+          </div>
+
+          <div className="card">
+            <h2>Claim details</h2>
+            <dl className="facts">
+              <div>
+                <dt>Policy</dt>
+                <dd>{claim.policy_no}</dd>
+              </div>
+              <div>
+                <dt>Vehicle</dt>
+                <dd>{claim.make_model || claim.policy?.vehicle?.make_model || '—'}</dd>
+              </div>
+              <div>
+                <dt>Registration</dt>
+                <dd>{claim.reg_no || claim.policy?.vehicle?.reg_no || '—'}</dd>
+              </div>
+              <div>
+                <dt>Incident date</dt>
+                <dd>{formatDate(claim.incident_date)}</dd>
+              </div>
+              <div>
+                <dt>Reported</dt>
+                <dd>{formatDateTime(claim.reported_at)}</dd>
+              </div>
+              {claim.garage && (
+                <div>
+                  <dt>Garage</dt>
+                  <dd>
+                    {claim.garage.name}
+                    <span className="muted"> · {claim.garage.city}</span>
+                  </dd>
+                </div>
+              )}
+            </dl>
+            {claim.description && (
+              <div className="desc-box">
+                <span className="muted">What you told us</span>
+                <p>{claim.description}</p>
+              </div>
+            )}
+          </div>
+
+          <div className="help-card">
+            <Icon name="info" size={18} />
+            <div>
+              <strong>Questions about this claim?</strong>
+              <p>
+                Quote <strong>{claim.claim_id}</strong> and email{' '}
+                <a href="mailto:support@claimdesk.example">support@claimdesk.example</a>.
+              </p>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  )
+}
+
+function describeEvent(event) {
+  const map = {
+    CLAIM_FILED: 'Claim filed',
+    STATUS_CHANGED: event.to_status
+      ? `Moved to ${String(event.to_status).toLowerCase().replaceAll('_', ' ')}`
+      : 'Status updated',
+    DOCUMENT_ADDED: 'Document added',
+    ESTIMATE_UPDATED: 'Repair estimate updated',
+    SEEDED: 'Claim created',
+    INTAKE_BLOCKED: 'Intake stopped',
+  }
+  return map[event.action] || String(event.action).replaceAll('_', ' ').toLowerCase()
+}
+
+function EstimateCard({ claim, meta, id, partTypes, closed, onSaved, setError }) {
+  const [editing, setEditing] = useState(false)
+  const [lines, setLines] = useState([])
+  const [saving, setSaving] = useState(false)
+
+  const current = claim.estimates || []
+  const total = current.reduce((sum, line) => sum + Number(line.amount_inr || 0), 0)
+
+  function startEdit() {
+    setLines(
+      current.length > 0
+        ? current.map((line) => ({ ...line }))
+        : [{ item: '', part_type: partTypes[0] || 'labour', amount_inr: '' }],
+    )
+    setEditing(true)
+  }
+
+  function update(index, patch) {
+    setLines((prev) => prev.map((line, i) => (i === index ? { ...line, ...patch } : line)))
+  }
+
+  async function save() {
+    setSaving(true)
+    setError('')
+    try {
+      const payload = lines
+        .filter((line) => Number(line.amount_inr) > 0)
+        .map((line) => ({
+          item: line.item || '',
+          part_type: line.part_type,
+          amount_inr: Number(line.amount_inr),
+        }))
+      await api(`/api/customer/claims/${id}/estimate`, {
+        method: 'POST',
+        body: { lines: payload },
+      })
+      setEditing(false)
+      await onSaved()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2>Repair estimate</h2>
+          <p className="muted">
+            {current.length === 0
+              ? 'No estimate yet. Adding one unlocks your final payout.'
+              : `${current.length} item${current.length === 1 ? '' : 's'} · ${money(total)}`}
+          </p>
+        </div>
+        {!closed && !editing && (
+          <button type="button" className="button ghost small" onClick={startEdit}>
+            {current.length === 0 ? 'Add estimate' : 'Edit'}
+          </button>
+        )}
+      </div>
+
+      {!editing && current.length > 0 && (
+        <div className="estimate-view">
+          {current.map((line, index) => (
+            <div className="estimate-line" key={index}>
+              <span className="part-tag">{line.part_type}</span>
+              <span className="estimate-name">{line.item || line.part_type}</span>
+              <strong>{money(line.amount_inr)}</strong>
+            </div>
+          ))}
+          <div className="estimate-line total">
+            <span className="estimate-name">Total estimate</span>
+            <strong>{money(total)}</strong>
+          </div>
+        </div>
+      )}
+
+      {editing && (
+        <div className="estimate-editor">
+          {lines.map((line, index) => (
+            <div className="est-row" key={index}>
+              <input
+                placeholder="Part or work"
+                value={line.item}
+                onChange={(event) => update(index, { item: event.target.value })}
+              />
+              <select
+                value={line.part_type}
+                onChange={(event) => update(index, { part_type: event.target.value })}
+              >
+                {(meta?.part_types || []).filter((part) => partTypes.includes(part)).map((part) => (
+                  <option key={part} value={part}>
+                    {part}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min="0"
+                placeholder="₹"
+                value={line.amount_inr}
+                onChange={(event) => update(index, { amount_inr: event.target.value })}
+              />
+              <button
+                type="button"
+                className="linkish"
+                onClick={() => setLines((prev) => prev.filter((_, i) => i !== index))}
+              >
+                Remove
+              </button>
+            </div>
+          ))}
+          <div className="button-row">
+            <button
+              type="button"
+              className="button ghost small"
+              onClick={() =>
+                setLines((prev) => [
+                  ...prev,
+                  { item: '', part_type: partTypes[0] || 'labour', amount_inr: '' },
+                ])
+              }
+            >
+              + Add item
+            </button>
+            <button type="button" className="button soft small" onClick={() => setEditing(false)}>
+              Cancel
+            </button>
+            <button type="button" className="button primary small" onClick={save} disabled={saving}>
+              {saving ? 'Saving…' : 'Save estimate'}
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
