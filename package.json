@@ -1,0 +1,20 @@
+{
+  "name": "claimdesk",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "customer-app",
+    "ops-app"
+  ],
+  "scripts": {
+    "dev": "concurrently -n API,CUSTOMER,OPS -c blue,green,magenta \"npm:dev:api\" \"npm:dev:customer\" \"npm:dev:ops\"",
+    "dev:api": "backend\\.venv\\Scripts\\python.exe -m uvicorn app.main:app --app-dir backend --reload --port 8000",
+    "dev:customer": "npm run dev -w customer-app",
+    "dev:ops": "npm run dev -w ops-app",
+    "build": "npm run build -w customer-app && npm run build -w ops-app",
+    "check": "backend\\.venv\\Scripts\\python.exe check_practice.py http://localhost:8000"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
