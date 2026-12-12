@@ -5,8 +5,25 @@ import { Breakdown, Icon, Spinner } from '../ui'
 
 const TYPE_ICONS = { accident: 'car', theft: 'key', flood: 'drop', glass: 'glass' }
 
+const COMMON_PARTS = [
+  { label: 'Bumper', part_type: 'plastic' },
+  { label: 'Door', part_type: 'metal' },
+  { label: 'Windshield', part_type: 'glass' },
+  { label: 'Headlight', part_type: 'plastic' },
+  { label: 'Fender', part_type: 'metal' },
+  { label: 'Paint', part_type: 'paint' },
+  { label: 'Labour', part_type: 'labour' },
+]
+
+function localDate(offsetDays = 0) {
+  const d = new Date()
+  d.setDate(d.getDate() + offsetDays)
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
 function today() {
-  return new Date().toISOString().slice(0, 10)
+  return localDate(0)
 }
 
 function localNow() {
@@ -47,6 +64,12 @@ const CAUSE_LABELS = {
   wear_and_tear: 'Wear and tear',
 }
 
+const DRAFT_PREFIX = 'claimdesk.draft.'
+
+function draftKey(policyNo) {
+  return `${DRAFT_PREFIX}${policyNo || 'anon'}`
+}
+
 export default function Wizard() {
   const navigate = useNavigate()
   const policy = getPolicy()
@@ -62,6 +85,8 @@ export default function Wizard() {
   const [checking, setChecking] = useState(false)
   const [error, setError] = useState('')
   const [blocked, setBlocked] = useState(null)
+  const [draftReady, setDraftReady] = useState(false)
+  const [draftRestored, setDraftRestored] = useState(false)
 
   useEffect(() => {
     if (!getToken()) {
@@ -76,6 +101,47 @@ export default function Wizard() {
       .catch(() => {})
   }, [navigate])
 
+  // Restore the draft saved in this browser, including after a refresh.
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(draftKey(policy?.policy_no))
+      if (raw) {
+        const draft = JSON.parse(raw)
+        if (draft.form) setForm({ ...initialForm(), ...draft.form })
+        if (Array.isArray(draft.estimate)) setEstimate(draft.estimate)
+        if (draft.docs && typeof draft.docs === 'object') setDocs(draft.docs)
+        if (Number.isInteger(draft.step)) setStep(draft.step)
+        setDraftRestored(true)
+      }
+    } catch {
+      /* A corrupt draft should never block a new claim. */
+    }
+    setDraftReady(true)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [policy?.policy_no])
+
+  // Autosave so closing the tab or refreshing does not lose the draft.
+  useEffect(() => {
+    if (!draftReady) return
+    const docsMeta = Object.fromEntries(
+      Object.entries(docs).map(([code, entry]) => [
+        code,
+        {
+          ready: Boolean(entry?.ready),
+          file_name: entry?.file?.name || entry?.file_name || null,
+        },
+      ]),
+    )
+    try {
+      localStorage.setItem(
+        draftKey(policy?.policy_no),
+        JSON.stringify({ form, step, docs: docsMeta, estimate, savedAt: new Date().toISOString() }),
+      )
+    } catch {
+      /* Storage can be full or blocked; the claim still works. */
+    }
+  }, [draftReady, form, step, docs, estimate, policy?.policy_no])
+
   const steps =
     form.claim_type === 'theft'
       ? ['incident', 'documents', 'review']
@@ -87,11 +153,6 @@ export default function Wizard() {
     [meta, form.claim_type],
   )
   const requiredDocs = typeMeta?.documents || []
-
-  const partTypes = useMemo(() => {
-    if (form.claim_type === 'theft') return ['total']
-    return (meta?.part_types || []).filter((part) => part !== 'total')
-  }, [meta, form.claim_type])
 
   const submittedDocs = requiredDocs
     .filter((doc) => docs[doc.code]?.ready || docs[doc.code]?.file)
@@ -196,12 +257,12 @@ export default function Wizard() {
     })
   }
 
-  function addEstimateLine() {
+  function addEstimateLine(part = null) {
     setEstimate((prev) => [
       ...prev,
       {
-        item: '',
-        part_type: partTypes[0] || 'labour',
+        item: part?.label || '',
+        part_type: part?.part_type || 'labour',
         amount_inr: '',
       },
     ])
@@ -215,6 +276,27 @@ export default function Wizard() {
 
   function removeEstimateLine(index) {
     setEstimate((prev) => prev.filter((_, i) => i !== index))
+  }
+
+  function saveAndExit() {
+    try {
+      const docsMeta = Object.fromEntries(
+        Object.entries(docs).map(([code, entry]) => [
+          code,
+          {
+            ready: Boolean(entry?.ready),
+            file_name: entry?.file?.name || entry?.file_name || null,
+          },
+        ]),
+      )
+      localStorage.setItem(
+        draftKey(policy?.policy_no),
+        JSON.stringify({ form, step, docs: docsMeta, estimate, savedAt: new Date().toISOString() }),
+      )
+    } catch {
+      /* The draft is a convenience; navigation must still work. */
+    }
+    navigate('/')
   }
 
   async function checkIncident() {
@@ -281,6 +363,7 @@ export default function Wizard() {
         return
       }
       const claim = res.claim
+      const uploadFailures = []
       for (const doc of requiredDocs) {
         const entry = docs[doc.code]
         if (!entry?.file) continue
@@ -292,11 +375,18 @@ export default function Wizard() {
             method: 'POST',
             form: data,
           })
-        } catch {
-          /* The claim is already filed; a failed upload can be retried from tracking. */
+        } catch (err) {
+          uploadFailures.push(`${entry.file.name || doc.label}: ${err.message}`)
         }
       }
-      navigate(`/claims/${claim.claim_id}?filed=1`)
+      try {
+        localStorage.removeItem(draftKey(policy?.policy_no))
+      } catch {
+        /* Ignore storage errors on submit. */
+      }
+      navigate(`/claims/${claim.claim_id}?filed=1`, {
+        state: uploadFailures.length ? { uploadFailures } : undefined,
+      })
     } catch (err) {
       setError(err.message)
       setSubmitting(false)
@@ -312,6 +402,9 @@ export default function Wizard() {
           </div>
           <span className="eyebrow">We can't accept this claim online</span>
           <h1>This claim isn't covered under your policy as described.</h1>
+          <p className="muted blocked-kind">
+            Claim type: <strong>{typeMeta?.label || form.claim_type}</strong>
+          </p>
           <p className="lede">
             {blocked.reason_text || blocked.intake?.reason_text || 'The policy does not cover this claim.'}
           </p>
@@ -319,9 +412,20 @@ export default function Wizard() {
             <span>Saved for our claims team</span>
             <strong>{blocked.intake?.intake_id || 'Logged'}</strong>
           </div>
+          <div className="soft-warning">
+            <Icon name="info" size={17} />
+            <div>
+              <strong>What happens next</strong>
+              <p>
+                A claims specialist will read the details you gave us and check your policy wording and
+                the incident date. If they find cover, they'll contact you and reopen the claim.
+              </p>
+            </div>
+          </div>
           <p className="muted">
-            We've recorded the details so a human can review them. If you think this is a mistake,
-            contact us and quote the reference above.
+            If you think this is a mistake, email{' '}
+            <a href="mailto:support@claimdesk.example">support@claimdesk.example</a> or call{' '}
+            <a href="tel:18001234567">1800 123 4567</a> and quote the reference above.
           </p>
           <div className="button-row">
             <Link className="button primary" to="/claims">
@@ -355,10 +459,20 @@ export default function Wizard() {
             {policy?.policy_no} · {policy?.vehicle?.reg_no} · cover until {formatDate(policy?.end_date)}
           </p>
         </div>
-        <Link className="button ghost small" to="/">
+        <button type="button" className="button ghost small" onClick={saveAndExit}>
           Save &amp; exit
-        </Link>
+        </button>
       </div>
+
+      {draftRestored && (
+        <div className="soft-warning draft-note">
+          <Icon name="info" size={17} />
+          <div>
+            <strong>Draft restored.</strong> We saved what you'd filled in so far on this device.
+            Files need to be added again if you refreshed the page.
+          </div>
+        </div>
+      )}
 
       <ol className="step-trail" aria-label="Claim progress">
         {steps.map((key, index) => {
@@ -382,6 +496,19 @@ export default function Wizard() {
 
       {currentKey === 'incident' && (
         <section className="card wizard-body">
+          <div className="safety-banner">
+            <span className="safety-icon">
+              <Icon name="shield" size={20} />
+            </span>
+            <div>
+              <strong>First — is everyone safe?</strong>
+              <p>
+                If anyone is hurt, call <a href="tel:112">112</a> straight away. You can file this
+                claim once everyone is safe.
+              </p>
+            </div>
+          </div>
+
           <div className="card-head">
             <div>
               <span className="eyebrow">Step 1</span>
@@ -405,9 +532,36 @@ export default function Wizard() {
             ))}
           </div>
 
+          <div className="date-shortcuts" role="group" aria-label="When did it happen?">
+            <span className="muted">When did it happen?</span>
+            <button
+              type="button"
+              className={`chip-button ${form.incident_date === today() ? 'active' : ''}`}
+              onClick={() => patchForm({ incident_date: today() })}
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              className={`chip-button ${form.incident_date === localDate(-1) ? 'active' : ''}`}
+              onClick={() => patchForm({ incident_date: localDate(-1) })}
+            >
+              Yesterday
+            </button>
+            <label className="date-pick">
+              <input
+                type="date"
+                value={form.incident_date}
+                max={today()}
+                onChange={(event) => patchForm({ incident_date: event.target.value })}
+              />
+              <span>Pick a date</span>
+            </label>
+          </div>
+
           <div className="two-col">
             <label className="field">
-              <span>When did it happen?</span>
+              <span>Exact date</span>
               <input
                 type="date"
                 value={form.incident_date}
@@ -452,33 +606,24 @@ export default function Wizard() {
           </label>
 
           <fieldset className="declarations">
-            <legend>Quick declarations</legend>
-            <label className="check-line">
-              <input
-                type="checkbox"
-                checked={!form.declarations.driver_had_valid_licence}
-                onChange={(event) =>
-                  patchDeclaration('driver_had_valid_licence', !event.target.checked)
-                }
-              />
-              <span>The driver did <strong>not</strong> have a valid licence</span>
-            </label>
-            <label className="check-line">
-              <input
-                type="checkbox"
-                checked={form.declarations.alcohol_involved}
-                onChange={(event) => patchDeclaration('alcohol_involved', event.target.checked)}
-              />
-              <span>Alcohol or drugs were involved</span>
-            </label>
-            <label className="check-line">
-              <input
-                type="checkbox"
-                checked={form.declarations.commercial_use}
-                onChange={(event) => patchDeclaration('commercial_use', event.target.checked)}
-              />
-              <span>The car was being used commercially (e.g. ride-hailing)</span>
-            </label>
+            <legend>A few quick questions</legend>
+            <YesNo
+              label="Was the driver licensed to drive at the time?"
+              value={form.declarations.driver_had_valid_licence}
+              yesLabel="Yes, licensed"
+              noLabel="No, not licensed"
+              onChange={(value) => patchDeclaration('driver_had_valid_licence', value)}
+            />
+            <YesNo
+              label="Was alcohol or drugs involved?"
+              value={form.declarations.alcohol_involved}
+              onChange={(value) => patchDeclaration('alcohol_involved', value)}
+            />
+            <YesNo
+              label="Was the car being used for hire or reward (for example ride-hailing)?"
+              value={form.declarations.commercial_use}
+              onChange={(value) => patchDeclaration('commercial_use', value)}
+            />
           </fieldset>
         </section>
       )}
@@ -496,7 +641,16 @@ export default function Wizard() {
           </div>
           <div className="choice-grid garages">
             {[...garages]
-              .sort((a, b) => Number(b.network) - Number(a.network))
+              .sort((a, b) => {
+                const city = String(policy?.city || '').toLowerCase()
+                const aLocal = String(a.city || '').toLowerCase() === city
+                const bLocal = String(b.city || '').toLowerCase() === city
+                if (aLocal !== bLocal) return aLocal ? -1 : 1
+                if (Number(b.network) !== Number(a.network)) {
+                  return Number(b.network) - Number(a.network)
+                }
+                return String(a.name).localeCompare(String(b.name))
+              })
               .map((garage) => (
                 <button
                   key={garage.garage_id}
@@ -633,69 +787,96 @@ export default function Wizard() {
             })}
           </div>
 
-          <div className="estimate-block">
-            <div className="section-head">
-              <div>
-                <h3>Repair estimate (optional)</h3>
-                <p className="muted">
-                  Don't have one yet? That's fine — we'll keep your claim open for it.
-                </p>
+          {form.claim_type === 'theft' ? (
+            <div className="estimate-block">
+              <div className="section-head">
+                <div>
+                  <h3>How a theft claim is paid</h3>
+                  <p className="muted">
+                    You don't need to list repair items. For theft we settle at your insured value
+                    minus the ₹1,000 compulsory deductible.
+                  </p>
+                </div>
               </div>
-              <span className="estimate-total">{money(estimateTotal)}</span>
+              {policy?.idv_inr ? (
+                <div className="theft-payout">
+                  <span className="muted">Your insured value</span>
+                  <strong>{money(policy.idv_inr)}</strong>
+                  <span className="muted">Compulsory deductible</span>
+                  <strong>− {money(1000)}</strong>
+                  <span>Estimated payout</span>
+                  <strong className="theft-total">{money(Math.max(0, policy.idv_inr - 1000))}</strong>
+                </div>
+              ) : null}
             </div>
+          ) : (
+            <div className="estimate-block">
+              <div className="section-head">
+                <div>
+                  <h3>Repair estimate (optional)</h3>
+                  <p className="muted">
+                    Tap what was damaged. Don't have an estimate yet? That's fine — we'll work out
+                    your amount once it's in.
+                  </p>
+                </div>
+                <span className="estimate-total">{money(estimateTotal)}</span>
+              </div>
 
-            {estimate.length > 0 && (
-              <div className="estimate-rows">
-                {estimate.map((line, index) => (
-                  <div className="est-row" key={index}>
-                    <input
-                      className="est-item"
-                      placeholder="Part or work"
-                      value={line.item}
-                      onChange={(event) => updateEstimateLine(index, { item: event.target.value })}
-                    />
-                    <select
-                      value={line.part_type}
-                      onChange={(event) => updateEstimateLine(index, { part_type: event.target.value })}
-                    >
-                      {partTypes.map((part) => (
-                        <option key={part} value={part}>
-                          {part.charAt(0).toUpperCase() + part.slice(1)}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      className="est-amount"
-                      type="number"
-                      min="0"
-                      inputMode="numeric"
-                      placeholder="₹"
-                      value={line.amount_inr}
-                      onChange={(event) =>
-                        updateEstimateLine(index, { amount_inr: event.target.value })
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="linkish est-remove"
-                      onClick={() => removeEstimateLine(index)}
-                    >
-                      Remove
-                    </button>
-                  </div>
+              <div className="part-picker">
+                {COMMON_PARTS.map((part) => (
+                  <button
+                    key={part.label}
+                    type="button"
+                    className="chip-button"
+                    onClick={() => addEstimateLine(part)}
+                  >
+                    + {part.label}
+                  </button>
                 ))}
               </div>
-            )}
 
-            <button type="button" className="button ghost small" onClick={addEstimateLine}>
-              + Add repair item
-            </button>
-            {form.claim_type === 'theft' && (
-              <p className="muted small-note">
-                For theft, add a single line with the total value (part type: Total).
-              </p>
-            )}
-          </div>
+              {estimate.length > 0 && (
+                <div className="estimate-rows">
+                  {estimate.map((line, index) => (
+                    <div className="est-row" key={index}>
+                      <input
+                        className="est-item"
+                        placeholder="Part or work"
+                        value={line.item}
+                        onChange={(event) => updateEstimateLine(index, { item: event.target.value })}
+                      />
+                      <input
+                        className="est-amount"
+                        type="number"
+                        min="0"
+                        inputMode="numeric"
+                        placeholder="₹ amount"
+                        value={line.amount_inr}
+                        onChange={(event) =>
+                          updateEstimateLine(index, { amount_inr: event.target.value })
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="linkish est-remove"
+                        onClick={() => removeEstimateLine(index)}
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="button ghost small"
+                onClick={() => addEstimateLine({ label: '', part_type: 'labour' })}
+              >
+                + Add another item
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -718,21 +899,43 @@ export default function Wizard() {
 
             {!previewLoading && preview && (
               <>
-                <div className="payout-hero">
-                  <span className="muted">Estimated payout</span>
-                  <div className="payout-amount">{money(preview.payout.estimated_payable_inr)}</div>
-                  <span className="muted">
-                    Based on {preview.payout.lines.length} repair item
-                    {preview.payout.lines.length === 1 ? '' : 's'} · values in ₹
-                  </span>
-                </div>
+                {form.claim_type !== 'theft' && preview.payout.lines.length === 0 ? (
+                  <div className="soft-warning amber">
+                    <Icon name="info" size={17} />
+                    <div>
+                      <strong>We'll work out your amount once the repair estimate is in.</strong>
+                      <p>
+                        You can file now. Add the estimate later and we'll update your payout
+                        automatically.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="payout-hero">
+                      <span className="muted">
+                        {form.claim_type === 'theft' ? 'Insured value payout' : 'Estimated payout'}
+                      </span>
+                      <div className="payout-amount">
+                        {money(preview.payout.estimated_payable_inr)}
+                      </div>
+                      <span className="muted">
+                        {form.claim_type === 'theft'
+                          ? 'Insured value minus the ₹1,000 compulsory deductible'
+                          : `Based on ${preview.payout.lines.length} repair item${
+                              preview.payout.lines.length === 1 ? '' : 's'
+                            } · values in ₹`}
+                      </span>
+                    </div>
 
-                <Breakdown
-                  payout={preview.payout}
-                  ncb={preview.ncb}
-                  policy={policy}
-                  claimType={form.claim_type}
-                />
+                    <Breakdown
+                      payout={preview.payout}
+                      ncb={preview.ncb}
+                      policy={policy}
+                      claimType={form.claim_type}
+                    />
+                  </>
+                )}
 
                 {preview.missing_documents.length > 0 && (
                   <div className="soft-warning amber">
@@ -814,6 +1017,32 @@ export default function Wizard() {
             )}
           </button>
         </div>
+      </div>
+    </div>
+  )
+}
+
+function YesNo({ label, value, onChange, yesLabel = 'Yes', noLabel = 'No' }) {
+  return (
+    <div className="yes-no-row">
+      <span className="yes-no-label">{label}</span>
+      <div className="yes-no-actions">
+        <button
+          type="button"
+          className={`chip-button ${value === true ? 'active' : ''}`}
+          aria-pressed={value === true}
+          onClick={() => onChange(true)}
+        >
+          {yesLabel}
+        </button>
+        <button
+          type="button"
+          className={`chip-button ${value === false ? 'active' : ''}`}
+          aria-pressed={value === false}
+          onClick={() => onChange(false)}
+        >
+          {noLabel}
+        </button>
       </div>
     </div>
   )

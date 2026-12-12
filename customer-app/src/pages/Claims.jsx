@@ -103,6 +103,8 @@ export default function Claims() {
 
 function ClaimCard({ claim }) {
   const amount = claim.approved_amount_inr ?? claim.estimated_payable_inr
+  const hasEstimate =
+    claim.claim_type === 'theft' || Number(claim.gross_estimate_inr || 0) > 0
   return (
     <Link to={`/claims/${claim.claim_id}`} className="claim-card">
       <div className="claim-card-top">
@@ -124,7 +126,7 @@ function ClaimCard({ claim }) {
         </div>
         <div className="claim-amount">
           <span className="muted">{claim.status === 'SETTLED' ? 'Settled' : 'Est. payout'}</span>
-          <strong>{money(amount)}</strong>
+          <strong>{hasEstimate ? money(amount) : 'To be worked out'}</strong>
         </div>
       </div>
       <div className="claim-card-foot">

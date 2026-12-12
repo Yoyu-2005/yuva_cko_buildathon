@@ -121,6 +121,7 @@ export function Breakdown({
   onRenewalReminder = null,
 }) {
   if (!payout) return null
+  const isTheft = claimType === 'theft'
   const zeroDepNote = (() => {
     if (claimType === 'theft') return null
     if (payout.zero_dep_applied) return null
@@ -145,17 +146,24 @@ export function Breakdown({
 
   return (
     <div className={`breakdown ${compact ? 'breakdown-compact' : ''}`}>
-      <div className="breakdown-row">
-        <span>Repair estimate</span>
-        <strong>{money(payout.gross_estimate_inr)}</strong>
-      </div>
-      {payout.depreciation_inr > 0 && (
+      {isTheft ? (
+        <div className="breakdown-row">
+          <span>Insured value</span>
+          <strong>{money(payout.idv_cap_inr)}</strong>
+        </div>
+      ) : (
+        <div className="breakdown-row">
+          <span>Repair estimate</span>
+          <strong>{money(payout.gross_estimate_inr)}</strong>
+        </div>
+      )}
+      {!isTheft && payout.depreciation_inr > 0 && (
         <div className="breakdown-row muted">
           <span>Depreciation on parts</span>
           <strong>− {money(payout.depreciation_inr)}</strong>
         </div>
       )}
-      {payout.zero_dep_applied && (
+      {!isTheft && payout.zero_dep_applied && (
         <div className="breakdown-row zero-dep">
           <span>
             <Icon name="spark" size={15} /> Zero-depreciation cover applied
