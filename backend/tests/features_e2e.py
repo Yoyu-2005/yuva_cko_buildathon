@@ -132,6 +132,23 @@ def main():
         json.dumps(row)[:250] if row else "missing",
     )
 
+    status, filtered = call("GET", "/api/ops/claims?garage_id=G-01", headers={"X-Ops-Key": "ops-demo"})
+    check("garage filter tolerates NULL garage", status == 200, f"{status} {str(filtered)[:120]}")
+
+    status, body = call(
+        "POST",
+        "/api/customer/preview",
+        {
+            **base_claim,
+            "claim_type": "theft",
+            "garage_id": None,
+            "documents_submitted": ["RC", "DRIVING_LICENCE", "FIR", "BOTH_KEYS"],
+            "estimate": [],
+        },
+        auth,
+    )
+    check("theft never requires a garage", status == 200, f"{status} {str(body)[:120]}")
+
     status, body = call("GET", f"/api/ops/claims/{claim_id}/messages", headers={"X-Ops-Key": "ops-demo"})
     check("ops reads messages", status == 200 and len(body.get("items", [])) == 1, str(body))
     status, queue = call("GET", "/api/ops/claims", headers={"X-Ops-Key": "ops-demo"})
