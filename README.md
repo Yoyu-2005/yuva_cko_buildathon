@@ -122,6 +122,14 @@ flowchart LR
 
 Base URL: `http://localhost:8000`. Interactive docs: `http://localhost:8000/docs`. Long responses are shortened with `...`.
 
+The `curl` examples are for Git Bash, macOS or Linux, run top to bottom. Customer calls need a token; set it once:
+
+```bash
+TOKEN=$(curl -s -X POST http://localhost:8000/api/customer/session -H "Content-Type: application/json" -d '{"policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788"}' | grep -o '"token":"[^"]*"' | cut -d'"' -f4)
+```
+
+The upload example needs any small image saved as `car.png`.
+
 ### Judging API (no auth)
 
 #### `POST /api/admin/reset`
@@ -592,6 +600,12 @@ Response `200`:
 {"items": [{"intake_id": "IN-A1F2A7", "policy_no": "MP-1011", "reg_no": "GJ-01-WX-7788", "claim_type": "accident", "...": "..."}]}
 ```
 
+Intake IDs are random, so pick one up first:
+
+```bash
+INTAKE_ID=$(curl -s -X GET http://localhost:8000/api/ops/intakes -H "X-Ops-Key: ops-demo" | grep -o 'IN-[A-Z0-9]*' | head -1)
+```
+
 #### `GET /api/ops/intakes/{intake_id}`
 
 Auth: `X-Ops-Key: ops-demo`  
@@ -599,7 +613,7 @@ Request body: none
 
 Example:
 ```bash
-curl -X GET http://localhost:8000/api/ops/intakes/IN-A1F2A7 -H "X-Ops-Key: ops-demo"
+curl -X GET http://localhost:8000/api/ops/intakes/$INTAKE_ID -H "X-Ops-Key: ops-demo"
 ```
 Response `200`:
 ```json
@@ -613,7 +627,7 @@ Request body: `{"ops_state": "REVIEWED", "ops_note": "Called customer"}`
 
 Example:
 ```bash
-curl -X PATCH http://localhost:8000/api/ops/intakes/IN-A1F2A7 -H "X-Ops-Key: ops-demo" -H "Content-Type: application/json" -d '{"ops_state": "REVIEWED", "ops_note": "Called customer"}'
+curl -X PATCH http://localhost:8000/api/ops/intakes/$INTAKE_ID -H "X-Ops-Key: ops-demo" -H "Content-Type: application/json" -d '{"ops_state": "REVIEWED", "ops_note": "Called customer"}'
 ```
 Response `200`:
 ```json
@@ -621,6 +635,12 @@ Response `200`:
 ```
 
 ### Customer decisions
+
+First file a claim that needs a customer decision:
+
+```bash
+curl -X POST http://localhost:8000/api/claims -H "Content-Type: application/json" -d '{"claim_id": "PC-7", "policy_no": "MP-1011", "claim_type": "glass", "incident_date": "2026-10-25", "reported_at": "2026-10-25T09:30:00", "garage_id": "G-10", "description": "Small crack in the windshield from a stone.", "declarations": {"driver_had_valid_licence": true, "alcohol_involved": false, "commercial_use": false, "cause": "collision"}, "documents_submitted": ["RC", "PHOTOS", "REPAIR_ESTIMATE"], "estimate": [{"item": "Windshield", "part_type": "glass", "amount_inr": 3500}, {"item": "Labour", "part_type": "labour", "amount_inr": 800}]}'
+```
 
 #### `POST /api/customer/claims/{claim_id}/decision`
 
