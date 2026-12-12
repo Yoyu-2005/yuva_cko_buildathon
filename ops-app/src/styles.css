@@ -2209,3 +2209,57 @@ select {
 .chat-form .button {
   flex: none;
 }
+
+/* ---------------------------------------------------------- phase 3 queue */
+
+.overdue-chip {
+  display: inline-flex;
+  width: fit-content;
+  border-radius: 999px;
+  background: #fdecec;
+  border: 1px solid #f3cdcd;
+  color: #a53434;
+  font-size: 0.66rem;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  padding: 2px 8px;
+}
+
+.queue-reason {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.doc-link {
+  color: var(--brand-dark);
+  font-size: 0.74rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.doc-link:hover {
+  text-decoration: underline;
+}
+
+.next-claim-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  border: 1px solid #c8ecdd;
+  background: #f7fdfa;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.next-claim-banner strong {
+  display: block;
+  font-size: 0.9rem;
+}
+
+.next-claim-banner p {
+  color: var(--muted);
+  font-size: 0.8rem;
+}

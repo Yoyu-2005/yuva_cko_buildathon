@@ -41,6 +41,7 @@ export default function ClaimDetail() {
   const [messageBody, setMessageBody] = useState('')
   const [sendingMessage, setSendingMessage] = useState(false)
   const [nudging, setNudging] = useState(false)
+  const [nextId, setNextId] = useState('')
 
   async function refresh() {
     const data = await ops(`/api/ops/claims/${id}`)
@@ -49,6 +50,7 @@ export default function ClaimDetail() {
   }
 
   useEffect(() => {
+    setNextId('')
     Promise.all([
       refresh(),
       fetch('/api/meta').then((res) => res.json()).then(setMeta),
@@ -93,6 +95,14 @@ export default function ClaimDetail() {
       setTarget('')
       setNote('')
       setAmount('')
+      ops('/api/ops/claims?bucket=OPEN&sort=overdue')
+        .then((res) => {
+          const next = (res.items || []).find(
+            (item) => item.claim_id !== id && item.status !== 'CUSTOMER_CONFIRMATION_PENDING',
+          )
+          setNextId(next?.claim_id || '')
+        })
+        .catch(() => {})
     } catch (err) {
       setError(err.message)
     } finally {
@@ -196,6 +206,18 @@ export default function ClaimDetail() {
         </div>
       )}
 
+      {nextId && (
+        <div className="next-claim-banner">
+          <div>
+            <strong>Decision saved.</strong>
+            <p>The next open claim is ready when you are.</p>
+          </div>
+          <button type="button" className="button primary small" onClick={() => navigate(`/claims/${nextId}`)}>
+            Next claim <Icon name="arrow" size={15} />
+          </button>
+        </div>
+      )}
+
       <div className="ops-head">
         <div>
           <div className="title-row">
@@ -222,8 +244,8 @@ export default function ClaimDetail() {
         <div className="waiting-banner">
           <Icon name="clock" size={16} />
           <span>
-            Waiting on the customer to confirm the no-claim-bonus trade-off. In Phase 2 this is a
-            status only — there is no customer accept/decline action yet.
+            Waiting on the customer to choose whether to go ahead with the payout or keep their
+            no-claim bonus. Their choice updates this claim automatically.
           </span>
         </div>
       )}
@@ -312,7 +334,7 @@ export default function ClaimDetail() {
                 ))}
               </ul>
             )}
-            {claim.decision_rule && (
+            {claim.decision_rule && !['SEED', 'IMPORTED'].includes(claim.decision_rule) && (
               <div className="rule-line">
                 <span>Why it is here</span>
                 <strong>{claim.decision_rule}</strong>
@@ -354,6 +376,17 @@ export default function ClaimDetail() {
                       <strong>{doc.label}</strong>
                       <small>{present ? 'On file' : 'Missing'}</small>
                       {addedAfterFiling && <span className="added-tag">Added after filing</span>}
+                      {present && docRow?.url && (
+                        <a
+                          className="doc-link"
+                          href={docRow.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          Open file
+                        </a>
+                      )}
                     </span>
                   </div>
                 )
@@ -414,10 +447,9 @@ export default function ClaimDetail() {
           <section className="panel">
             <div className="panel-head">
               <h2>Payout engine</h2>
-              {claim.engine_version && <span className="muted small">{claim.engine_version}</span>}
             </div>
             <PayoutBreakdown payout={claim.payout} ncb={claim.ncb} />
-            {claim.decision_rule && (
+            {claim.decision_rule && !['SEED', 'IMPORTED'].includes(claim.decision_rule) && (
               <div className="rule-line">
                 <span>Decision rule</span>
                 <strong>{claim.decision_rule}</strong>
@@ -429,7 +461,7 @@ export default function ClaimDetail() {
           <section className="panel">
             <div className="panel-head">
               <h2>Messages</h2>
-              <span className="muted small">Private with the customer</span>
+              <span className="muted small">Visible to the customer</span>
             </div>
             <div className="chat-thread ops-chat">
               {messages.length === 0 ? (
@@ -498,8 +530,8 @@ export default function ClaimDetail() {
             </div>
             {claim.status === 'CUSTOMER_CONFIRMATION_PENDING' ? (
               <p className="muted">
-                Waiting on customer. Phase 2 has no accept/decline action, so this claim stays here
-                until a later phase adds the customer response.
+                Waiting on the customer's choice between the payout and their no-claim bonus. Their
+                answer updates this claim automatically — no action needed here.
               </p>
             ) : allowed.length === 0 ? (
               <p className="muted">This claim is in a terminal state. No further transitions.</p>
@@ -541,31 +573,39 @@ export default function ClaimDetail() {
                       <input
                         type="number"
                         min="0"
+                        max={claim.estimated_payable_inr}
                         value={amount}
                         onChange={(event) => setAmount(event.target.value)}
                         placeholder={String(claim.estimated_payable_inr ?? 0)}
                       />
+                      <small className="muted">
+                        Capped at the estimated payout of {money(claim.estimated_payable_inr)}.
+                      </small>
                     </label>
                   )}
 
                   <label className="field">
                     <span>
                       {target === 'REJECTED'
-                        ? 'Customer-facing rejection reason (required)'
-                        : 'Internal note (optional)'}
+                        ? 'Rejection reason — the customer will see this (required)'
+                        : 'Internal note — not shown to the customer (optional)'}
                     </span>
                     <textarea
                       rows={3}
                       value={note}
                       onChange={(event) => setNote(event.target.value)}
-                      placeholder="Why are you making this change?"
+                      placeholder={
+                        target === 'REJECTED'
+                          ? 'Explain in plain words why this claim is not covered…'
+                          : 'Private note for the claims team…'
+                      }
                     />
                   </label>
 
                   {target === 'REJECTED' && (
                     <div className="note-preview">
                       <span>The customer will be told:</span>
-                      <strong>{note.trim() || 'Add a note before confirming rejection.'}</strong>
+                      <strong>{note.trim() || 'Add a reason before confirming rejection.'}</strong>
                     </div>
                   )}
 

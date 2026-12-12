@@ -14,8 +14,9 @@ import {
   statusLabel,
 } from '../ui'
 
-const BUCKET_TABS = ['B', 'A', 'C', 'DOCS', 'CLOSED', 'ALL']
-const DEFAULT_BUCKET = 'B'
+const BUCKET_TABS = ['OPEN', 'B', 'A', 'C', 'DOCS', 'CLOSED', 'ALL']
+const DEFAULT_BUCKET = 'OPEN'
+const DEFAULT_SORT = 'overdue'
 
 export default function Queue() {
   const navigate = useNavigate()
@@ -24,7 +25,7 @@ export default function Queue() {
   const [bucket, setBucket] = useState(DEFAULT_BUCKET)
   const [status, setStatus] = useState('ALL')
   const [claimType, setClaimType] = useState('ALL')
-  const [sort, setSort] = useState('activity')
+  const [sort, setSort] = useState(DEFAULT_SORT)
   const [search, setSearch] = useState('')
   const [debounced, setDebounced] = useState('')
   const [error, setError] = useState('')
@@ -73,10 +74,10 @@ export default function Queue() {
       <div className="ops-head">
         <div>
           <span className="eyebrow">Claims queue</span>
-          <h1>Claims by next action</h1>
+          <h1>Open claims, overdue first</h1>
           <p className="muted">
-            Every claim lands in a bucket so ops knows what to do next. Start with{' '}
-            <strong>B — Needs decision</strong>.
+            Every open claim is here with a one-line reason. Start at the top: oldest overdue
+            claims come first, then the rest.
           </p>
         </div>
         <div className="refresh-note">
@@ -86,40 +87,43 @@ export default function Queue() {
 
       <div className="stat-grid">
         <StatCard
-          label="B — Needs decision"
-          value={buckets.B ?? '—'}
-          hint="Default queue"
+          label="Open claims"
+          value={buckets.OPEN ?? '—'}
+          hint="Everything still live"
+          icon="inbox"
+          tone="violet"
+          active={bucket === 'OPEN'}
+          onClick={() => setBucket('OPEN')}
+        />
+        <StatCard
+          label="Overdue"
+          value={buckets.OVERDUE ?? '—'}
+          hint="Past SLA, oldest first"
           icon="alert"
+          tone="amber"
+          active={bucket === 'OPEN' && sort === 'overdue'}
+          onClick={() => {
+            setBucket('OPEN')
+            setSort('overdue')
+          }}
+        />
+        <StatCard
+          label="Needs decision"
+          value={buckets.B ?? '—'}
+          hint="Ops decision required"
+          icon="shield"
           tone="violet"
           active={bucket === 'B'}
           onClick={() => setBucket('B')}
         />
         <StatCard
-          label="C — Needs verification"
-          value={buckets.C ?? '—'}
-          hint="Check before deciding"
-          icon="shield"
-          tone="amber"
-          active={bucket === 'C'}
-          onClick={() => setBucket('C')}
-        />
-        <StatCard
-          label="Docs — Chasing docs"
+          label="Chasing docs"
           value={buckets.DOCS ?? '—'}
           hint="Waiting on the customer"
           icon="doc"
-          tone="amber"
+          tone="green"
           active={bucket === 'DOCS'}
           onClick={() => setBucket('DOCS')}
-        />
-        <StatCard
-          label="A — Likely fine"
-          value={buckets.A ?? '—'}
-          hint="Low-touch claims"
-          icon="check"
-          tone="green"
-          active={bucket === 'A'}
-          onClick={() => setBucket('A')}
         />
       </div>
 
@@ -154,7 +158,7 @@ export default function Queue() {
               className="button ghost small"
               onClick={() => setBucket(DEFAULT_BUCKET)}
             >
-              Back to needs decision
+              Back to open queue
             </button>
           )}
         </div>
@@ -184,6 +188,7 @@ export default function Queue() {
             <option value="glass">Glass</option>
           </select>
           <select value={sort} onChange={(event) => setSort(event.target.value)}>
+            <option value="overdue">Overdue first</option>
             <option value="activity">Recent customer activity</option>
             <option value="newest">Newest</option>
             <option value="oldest">Oldest</option>
@@ -221,8 +226,8 @@ export default function Queue() {
                 <tr>
                   <th>Claim</th>
                   <th>Customer</th>
-                  <th>Vehicle</th>
                   <th>Status &amp; flags</th>
+                  <th>Why it's here</th>
                   <th className="num">Payout</th>
                   <th>Age</th>
                   <th />
@@ -248,12 +253,7 @@ export default function Queue() {
                       <div className="cell-stack">
                         <strong>{claim.holder_first_name || '—'}</strong>
                         <span className="muted">{claim.city || '—'}</span>
-                      </div>
-                    </td>
-                    <td>
-                      <div className="cell-stack">
-                        <strong>{claim.reg_no || '—'}</strong>
-                        <span className="muted">{claim.make_model || '—'}</span>
+                        <span className="muted">{claim.reg_no || '—'}</span>
                       </div>
                     </td>
                     <td>
@@ -275,6 +275,13 @@ export default function Queue() {
                             <Icon name="doc" size={12} /> {claim.missing_documents.length} missing
                           </span>
                         )}
+                      </div>
+                    </td>
+                    <td>
+                      <div className="cell-stack">
+                        {claim.overdue && <span className="overdue-chip">Overdue</span>}
+                        <strong className="queue-reason">{claim.queue_reason || '—'}</strong>
+                        <span className="muted">{formatDate(claim.incident_date)}</span>
                       </div>
                     </td>
                     <td className="num">

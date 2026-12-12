@@ -33,6 +33,7 @@ const TONE = {
 export const STATUS_LIST = Object.keys(STATUS_LABELS)
 
 export const BUCKETS = [
+  { key: 'OPEN', letter: 'Open', label: 'All open claims', hint: 'Oldest or overdue first' },
   { key: 'A', letter: 'A', label: 'Likely fine', hint: 'Routine or already approved' },
   { key: 'B', letter: 'B', label: 'Needs decision', hint: 'Ops decision required' },
   { key: 'C', letter: 'C', label: 'Needs verification', hint: 'Check before deciding' },

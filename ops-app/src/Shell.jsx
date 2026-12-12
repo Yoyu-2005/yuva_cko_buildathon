@@ -55,7 +55,7 @@ export default function Shell({ children, onSignOut }) {
         </nav>
 
         <div className="side-foot">
-          <div className="env-pill">Phase 1 · synthetic data</div>
+          <div className="env-pill">Synthetic demo data</div>
           <div className="side-user">
             <span className="avatar">KO</span>
             <span>
