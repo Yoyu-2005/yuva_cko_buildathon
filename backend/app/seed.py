@@ -61,7 +61,7 @@ def reset_policies(conn):
 
 
 def reset_claims(conn):
-    for table in ("invalid_intakes", "notifications", "audit_events", "claim_estimates", "claim_documents", "claims"):
+    for table in ("claim_messages", "renewal_reminders", "invalid_intakes", "notifications", "audit_events", "claim_estimates", "claim_documents", "claims"):
         conn.execute(f"DELETE FROM {table}")
     shutil.rmtree(config.UPLOAD_DIR, ignore_errors=True)
     config.UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -104,11 +104,11 @@ def reset_claims(conn):
 
         conn.execute(
             """INSERT INTO claims (claim_id, policy_no, claim_type, incident_date, reported_at, garage_id,
-                description, declarations_json, status, status_updated_at, created_at, reminders_sent,
-                last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
+                description, declarations_json, status, status_updated_at, created_at, last_customer_activity_at,
+                reminders_sent, last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
                 depreciation_inr, zero_dep_applied, decision_rule, decision_reason, missing_documents_json,
                 payout_json, policy_snapshot_json, garage_snapshot_json, channel, engine_version)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 claim["claim_id"],
                 claim["policy_no"],
@@ -120,6 +120,7 @@ def reset_claims(conn):
                 json.dumps(claim.get("declarations") or {}),
                 status,
                 status_updated_at,
+                created_at,
                 created_at,
                 int(claim.get("reminders_sent") or 0),
                 claim.get("last_reminder_at"),

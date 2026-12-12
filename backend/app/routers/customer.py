@@ -6,7 +6,15 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 
 from .. import config, services
 from ..db import claims_conn, policy_conn
-from ..schemas import DocDeclareIn, EstimateIn, FileClaimIn, PreviewIn, SessionIn
+from ..schemas import (
+    DocDeclareIn,
+    EstimateIn,
+    FileClaimIn,
+    MessageIn,
+    PreviewIn,
+    RenewalReminderIn,
+    SessionIn,
+)
 from ..security import issue_token, require_customer
 
 router = APIRouter(prefix="/api/customer", tags=["customer"])
@@ -50,6 +58,16 @@ def _claim_or_404(conn, policy_no: str, claim_id: str):
     if not row or row["policy_no"] != policy_no:
         raise HTTPException(status_code=404, detail="Claim not found.")
     return row
+
+
+def _check_custom_garage(body) -> None:
+    custom = getattr(body, "custom_garage", None)
+    if custom is None:
+        return
+    if not str(custom.name or "").strip():
+        raise HTTPException(
+            status_code=400, detail="Enter the name of the garage repairing your car."
+        )
 
 
 @router.get("/samples")
@@ -117,6 +135,7 @@ def me(policy_no: str = Depends(require_customer)):
 
 @router.post("/preview")
 def preview(body: PreviewIn, policy_no: str = Depends(require_customer)):
+    _check_custom_garage(body)
     with policy_conn() as conn:
         policy = services.get_policy(conn, policy_no)
     if not policy:
@@ -130,6 +149,7 @@ def preview(body: PreviewIn, policy_no: str = Depends(require_customer)):
 
 @router.post("/claims")
 def file_claim(body: FileClaimIn, policy_no: str = Depends(require_customer)):
+    _check_custom_garage(body)
     with policy_conn() as conn:
         policy = services.get_policy(conn, policy_no)
     if not policy:
@@ -150,6 +170,7 @@ def file_claim(body: FileClaimIn, policy_no: str = Depends(require_customer)):
 
 @router.post("/intake")
 def log_invalid_intake(body: PreviewIn, policy_no: str = Depends(require_customer)):
+    _check_custom_garage(body)
     with policy_conn() as conn:
         policy = services.get_policy(conn, policy_no)
     if not policy:
@@ -240,3 +261,48 @@ def customer_estimate(claim_id: str, body: EstimateIn, policy_no: str = Depends(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
     return detail
+
+
+@router.get("/claims/{claim_id}/messages")
+def customer_messages(claim_id: str, policy_no: str = Depends(require_customer)):
+    with claims_conn() as conn:
+        _claim_or_404(conn, policy_no, claim_id)
+        items = services.list_messages(conn, claim_id, "customer")
+    return {"items": items}
+
+
+@router.post("/claims/{claim_id}/messages")
+def send_customer_message(claim_id: str, body: MessageIn, policy_no: str = Depends(require_customer)):
+    with claims_conn() as conn:
+        _claim_or_404(conn, policy_no, claim_id)
+        try:
+            message = services.add_message(conn, claim_id, "customer", body.body)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return message
+
+
+@router.post("/claims/{claim_id}/withdraw")
+def withdraw_claim(claim_id: str, policy_no: str = Depends(require_customer)):
+    with claims_conn() as conn:
+        _claim_or_404(conn, policy_no, claim_id)
+        try:
+            detail = services.withdraw_claim(conn, claim_id, actor="customer")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return detail
+
+
+@router.post("/claims/{claim_id}/renewal-reminder")
+def renewal_reminder(
+    claim_id: str,
+    body: RenewalReminderIn,
+    policy_no: str = Depends(require_customer),
+):
+    with claims_conn() as conn:
+        _claim_or_404(conn, policy_no, claim_id)
+        try:
+            result = services.set_renewal_reminder(conn, claim_id, body.opt_in, actor="customer")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return result

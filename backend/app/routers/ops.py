@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from .. import services
 from ..db import claims_conn, policy_conn
-from ..schemas import EstimateIn, IntakeUpdateIn, OpsStatusIn
+from ..schemas import EstimateIn, IntakeUpdateIn, MessageIn, OpsStatusIn
 from ..security import require_ops
 
 router = APIRouter(prefix="/api/ops", tags=["ops"], dependencies=[Depends(require_ops)])
@@ -41,7 +41,7 @@ def list_claims(
     city: str | None = None,
     garage_id: str | None = None,
     q: str | None = None,
-    sort: str = "newest",
+    sort: str = "activity",
 ):
     with claims_conn() as conn:
         items = services.ops_summaries(conn)
@@ -97,6 +97,34 @@ def ops_estimate(claim_id: str, body: EstimateIn):
     if not detail:
         raise HTTPException(status_code=404, detail="Claim not found.")
     return detail
+
+
+@router.get("/claims/{claim_id}/messages")
+def ops_messages(claim_id: str):
+    with claims_conn() as conn:
+        row = conn.execute("SELECT claim_id FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Claim not found.")
+        items = services.list_messages(conn, claim_id, "ops")
+    return {"items": items}
+
+
+@router.post("/claims/{claim_id}/messages")
+def send_ops_message(claim_id: str, body: MessageIn):
+    with claims_conn() as conn:
+        try:
+            message = services.add_message(conn, claim_id, "ops", body.body)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not message:
+        raise HTTPException(status_code=404, detail="Claim not found.")
+    return message
+
+
+@router.get("/renewal-reminders")
+def renewal_reminders():
+    with claims_conn() as conn:
+        return {"items": services.list_renewal_reminders(conn)}
 
 
 @router.get("/intakes")

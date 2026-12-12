@@ -14,11 +14,18 @@ class EstimateLine(BaseModel):
     amount_inr: int
 
 
+class CustomGarage(BaseModel):
+    name: str = ""
+    address: str | None = None
+    phone: str | None = None
+
+
 class PreviewIn(BaseModel):
     claim_type: str
     incident_date: str
     reported_at: str | None = None
     garage_id: str | None = None
+    custom_garage: CustomGarage | None = None
     description: str = ""
     declarations: Declarations = Field(default_factory=Declarations)
     documents_submitted: list[str] = Field(default_factory=list)
@@ -56,3 +63,11 @@ class OpsStatusIn(BaseModel):
 class IntakeUpdateIn(BaseModel):
     ops_state: str
     ops_note: str | None = None
+
+
+class MessageIn(BaseModel):
+    body: str
+
+
+class RenewalReminderIn(BaseModel):
+    opt_in: bool = True

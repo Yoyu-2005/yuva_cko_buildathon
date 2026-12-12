@@ -1,4 +1,5 @@
 import json
+import re
 import uuid
 from datetime import date, datetime, timedelta
 
@@ -92,6 +93,20 @@ def garage_snapshot(garage: dict | None) -> dict | None:
     }
 
 
+def cleaned_garage_snapshot(cleaned: dict) -> dict | None:
+    """Snapshot a network garage or a customer-provided one for the claim."""
+    custom = cleaned.get("custom_garage")
+    if custom:
+        return {
+            "custom": True,
+            "name": custom["name"],
+            "address": custom.get("address"),
+            "phone": custom.get("phone"),
+            "network": False,
+        }
+    return garage_snapshot(lookup_garage(cleaned.get("garage_id")))
+
+
 # ---------------------------------------------------------------- claims
 
 
@@ -139,6 +154,12 @@ def claim_summary(row) -> dict:
         "status": row["status"],
         "status_updated_at": row["status_updated_at"],
         "created_at": row["created_at"],
+        "last_customer_activity_at": row["last_customer_activity_at"],
+        "new_activity": bool(
+            row["last_customer_activity_at"]
+            and row["last_customer_activity_at"] > row["created_at"]
+        ),
+        "unread_messages": 0,
         "estimated_payable_inr": row["estimated_payable_inr"],
         "approved_amount_inr": row["approved_amount_inr"],
         "missing_documents": _parse_json(row["missing_documents_json"], []),
@@ -173,6 +194,8 @@ def next_step(claim: dict) -> str:
         return "This claim was not approved. Contact support if you think this is wrong."
     if status == "AUTO_CLOSED":
         return "This claim was closed because documents were not received. You can contact support."
+    if status == "WITHDRAWN":
+        return "You withdrew this claim. No payout was made and your no-claim bonus is unaffected."
     return "We're processing your claim."
 
 
@@ -242,7 +265,17 @@ def claim_detail(conn, claim_id: str) -> dict | None:
         )
     ]
     data["next_step"] = next_step(data)
-    data["allowed_transitions"] = config.ALLOWED_TRANSITIONS.get(data["status"], [])
+    data["allowed_transitions"] = [
+        status
+        for status in config.ALLOWED_TRANSITIONS.get(data["status"], [])
+        if status != "WITHDRAWN"
+    ]
+    data["withdrawable"] = data["status"] in config.WITHDRAWABLE_STATUSES
+    reminder = conn.execute(
+        "SELECT * FROM renewal_reminders WHERE policy_no=? AND kind='ZERO_DEP'",
+        (row["policy_no"],),
+    ).fetchone()
+    data["renewal_reminder"] = dict(reminder) if reminder else None
     data["claim_type_label"] = config.CLAIM_TYPE_LABELS.get(data["claim_type"], data["claim_type"])
     return data
 
@@ -298,16 +331,35 @@ def validate_payload(payload: dict, require_garage: bool = True) -> dict:
     estimate = normalise_estimate(payload.get("estimate") or [], claim_type)
 
     garage_id = payload.get("garage_id") or None
-    if require_garage and claim_type != "theft" and not garage_id:
-        raise ValueError("Choose a garage for this claim.")
-    if garage_id and not lookup_garage(garage_id):
+    custom_raw = payload.get("custom_garage")
+    custom_garage = None
+    if custom_raw:
+        # A customer-provided garage wins over any network garage selection.
+        garage_id = None
+        name = str(custom_raw.get("name") or "").strip()
+        if not name:
+            raise ValueError("Enter the name of the garage repairing your car.")
+        if len(name) > 120:
+            raise ValueError("Garage name must be 120 characters or fewer.")
+        phone = str(custom_raw.get("phone") or "").strip()
+        if phone and (len(phone) > 20 or not re.fullmatch(r"[0-9+\s]+", phone)):
+            raise ValueError("Enter a valid garage phone number (digits, spaces and + only).")
+        address = str(custom_raw.get("address") or "").strip()
+        if len(address) > 300:
+            raise ValueError("Garage address must be 300 characters or fewer.")
+        custom_garage = {"name": name, "address": address or None, "phone": phone or None}
+    elif garage_id and not lookup_garage(garage_id):
         raise ValueError("That garage could not be found.")
+
+    if require_garage and claim_type != "theft" and not garage_id and not custom_garage:
+        raise ValueError("Choose a garage, or tell us where you plan to repair the car.")
 
     return {
         "claim_type": claim_type,
         "incident_date": incident_date,
         "reported_at": reported_at,
         "garage_id": garage_id,
+        "custom_garage": custom_garage,
         "description": str(payload.get("description") or "").strip()[:2000],
         "declarations": declarations,
         "documents_submitted": submitted,
@@ -360,7 +412,7 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
     conn.execute("DELETE FROM claims WHERE claim_id=?", (claim_id,))
 
     status = status_for(evaluation)
-    garage = lookup_garage(cleaned.get("garage_id"))
+    garage_snap = cleaned_garage_snapshot(cleaned)
     created = now_iso()
     payout = evaluation["payout"]
 
@@ -376,11 +428,11 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
 
     conn.execute(
         """INSERT INTO claims (claim_id, policy_no, claim_type, incident_date, reported_at, garage_id,
-            description, declarations_json, status, status_updated_at, created_at, reminders_sent,
-            last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
+            description, declarations_json, status, status_updated_at, created_at, last_customer_activity_at,
+            reminders_sent, last_reminder_at, approved_amount_inr, estimated_payable_inr, gross_estimate_inr,
             depreciation_inr, zero_dep_applied, decision_rule, decision_reason, missing_documents_json,
             payout_json, policy_snapshot_json, garage_snapshot_json, channel, engine_version)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             claim_id,
             policy["policy_no"],
@@ -391,6 +443,7 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
             cleaned.get("description"),
             json.dumps(cleaned["declarations"]),
             status,
+            created,
             created,
             created,
             0,
@@ -405,7 +458,7 @@ def persist_claim(conn, policy: dict, cleaned: dict, evaluation: dict, claim_id:
             json.dumps(evaluation["missing_documents"]),
             json.dumps(payout),
             json.dumps(policy_snapshot(policy)),
-            json.dumps(garage_snapshot(garage)) if garage else None,
+            json.dumps(garage_snap) if garage_snap else None,
             channel,
             config.ENGINE_VERSION,
         ),
@@ -549,6 +602,10 @@ def declare_document(conn, claim_id: str, doc_type: str, actor: str = "customer"
         row["status"],
         f"{doc_type} added" + (f" ({meta.get('file_name')})" if meta.get("file_name") else ""),
     )
+    conn.execute(
+        "UPDATE claims SET last_customer_activity_at=? WHERE claim_id=?",
+        (now_iso(), claim_id),
+    )
     return recompute_claim(conn, claim_id, actor)
 
 
@@ -582,6 +639,11 @@ def set_estimate(conn, claim_id: str, lines, actor: str = "customer") -> dict | 
         row["status"],
         f"{len(cleaned)} line(s), ₹{sum(l['amount_inr'] for l in cleaned):,}",
     )
+    if actor == "customer":
+        conn.execute(
+            "UPDATE claims SET last_customer_activity_at=? WHERE claim_id=?",
+            (now_iso(), claim_id),
+        )
     return recompute_claim(conn, claim_id, actor)
 
 
@@ -592,6 +654,8 @@ def update_status(conn, claim_id: str, new_status: str, note: str | None = None,
     new_status = str(new_status or "").upper()
     if new_status not in config.STATUSES:
         raise ValueError("Unknown claim status.")
+    if new_status == "WITHDRAWN":
+        raise ValueError("Withdrawal is customer-initiated and cannot be set by ops.")
     allowed = config.ALLOWED_TRANSITIONS.get(row["status"], [])
     if new_status not in allowed:
         raise ValueError(
@@ -621,6 +685,178 @@ def update_status(conn, claim_id: str, new_status: str, note: str | None = None,
     return claim_detail(conn, claim_id)
 
 
+def withdraw_claim(conn, claim_id: str, actor: str = "customer") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    if row["status"] not in config.WITHDRAWABLE_STATUSES:
+        raise ValueError("This claim can no longer be withdrawn.")
+    policy = _parse_json(row["policy_snapshot_json"], {})
+    payable = int(row["estimated_payable_inr"] or 0)
+    ncb = engine.ncb_summary(policy, payable)
+    updated = now_iso()
+    conn.execute(
+        "UPDATE claims SET status=?, status_updated_at=?, last_customer_activity_at=? WHERE claim_id=?",
+        ("WITHDRAWN", updated, updated, claim_id),
+    )
+    note = (
+        f"Customer withdrew the claim. Payout forgone ₹{payable:,}; "
+        f"no-claim bonus preserved ₹{ncb['at_stake_inr']:,}."
+    )
+    add_audit(conn, claim_id, actor, "CLAIM_WITHDRAWN", row["status"], "WITHDRAWN", note)
+    return claim_detail(conn, claim_id)
+
+
+def list_messages(conn, claim_id: str, side: str) -> list[dict]:
+    column = "read_by_ops_at" if side == "ops" else "read_by_customer_at"
+    other = "customer" if side == "ops" else "ops"
+    conn.execute(
+        f"UPDATE claim_messages SET {column}=? WHERE claim_id=? AND sender=? AND {column} IS NULL",
+        (now_iso(), claim_id, other),
+    )
+    rows = conn.execute(
+        "SELECT * FROM claim_messages WHERE claim_id=? ORDER BY id", (claim_id,)
+    ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "claim_id": row["claim_id"],
+            "sender": row["sender"],
+            "body": row["body"],
+            "created_at": row["created_at"],
+            "read_by_ops_at": row["read_by_ops_at"],
+            "read_by_customer_at": row["read_by_customer_at"],
+        }
+        for row in rows
+    ]
+
+
+def add_message(conn, claim_id: str, sender: str, body: str) -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    text = str(body or "").strip()
+    if not text:
+        raise ValueError("Write a message before sending.")
+    if len(text) > 2000:
+        raise ValueError("Keep messages to 2,000 characters or fewer.")
+    created = now_iso()
+    cursor = conn.execute(
+        "INSERT INTO claim_messages (claim_id, sender, body, created_at) VALUES (?,?,?,?)",
+        (claim_id, sender, text, created),
+    )
+    if sender == "customer":
+        conn.execute(
+            "UPDATE claims SET last_customer_activity_at=? WHERE claim_id=?",
+            (created, claim_id),
+        )
+    add_audit(conn, claim_id, sender, "MESSAGE_SENT", row["status"], row["status"], text[:500])
+    return {
+        "id": cursor.lastrowid,
+        "claim_id": claim_id,
+        "sender": sender,
+        "body": text,
+        "created_at": created,
+        "read_by_ops_at": None,
+        "read_by_customer_at": None,
+    }
+
+
+def set_renewal_reminder(conn, claim_id: str, opt_in: bool, actor: str = "customer") -> dict | None:
+    row = conn.execute("SELECT * FROM claims WHERE claim_id=?", (claim_id,)).fetchone()
+    if not row:
+        return None
+    policy = _parse_json(row["policy_snapshot_json"], {})
+    due_date = policy.get("end_date")
+    existing = conn.execute(
+        "SELECT * FROM renewal_reminders WHERE policy_no=? AND kind='ZERO_DEP'",
+        (row["policy_no"],),
+    ).fetchone()
+    created = now_iso()
+
+    if opt_in:
+        was_active = bool(existing and existing["status"] == "ACTIVE")
+        if existing:
+            conn.execute(
+                "UPDATE renewal_reminders SET status='ACTIVE', source_claim_id=?, due_date=?, created_at=?"
+                " WHERE id=?",
+                (claim_id, due_date, created, existing["id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO renewal_reminders (policy_no, kind, source_claim_id, due_date, status, created_at)"
+                " VALUES (?,?,?,?,?,?)",
+                (row["policy_no"], "ZERO_DEP", claim_id, due_date, "ACTIVE", created),
+            )
+        if not was_active:
+            add_notification(
+                conn,
+                claim_id,
+                "customer",
+                "RENEWAL_REMINDER_SET",
+                {"due_date": due_date, "kind": "ZERO_DEP"},
+            )
+            add_audit(
+                conn,
+                claim_id,
+                actor,
+                "RENEWAL_REMINDER_SET",
+                row["status"],
+                row["status"],
+                f"Zero-dep renewal reminder set for the policy ending {due_date}.",
+            )
+    elif existing and existing["status"] == "ACTIVE":
+        conn.execute(
+            "UPDATE renewal_reminders SET status='DISMISSED' WHERE id=?", (existing["id"],)
+        )
+        add_audit(
+            conn,
+            claim_id,
+            actor,
+            "RENEWAL_REMINDER_DISMISSED",
+            row["status"],
+            row["status"],
+            "Zero-dep renewal reminder dismissed.",
+        )
+
+    updated = conn.execute(
+        "SELECT * FROM renewal_reminders WHERE policy_no=? AND kind='ZERO_DEP'",
+        (row["policy_no"],),
+    ).fetchone()
+    return {
+        "opted_in": bool(updated and updated["status"] == "ACTIVE"),
+        "reminder": dict(updated) if updated else None,
+    }
+
+
+def list_renewal_reminders(conn) -> list[dict]:
+    rows = conn.execute(
+        "SELECT * FROM renewal_reminders WHERE status='ACTIVE' ORDER BY due_date, policy_no"
+    ).fetchall()
+    out = []
+    for row in rows:
+        snap_row = conn.execute(
+            "SELECT policy_snapshot_json FROM claims WHERE policy_no=?"
+            " ORDER BY created_at DESC LIMIT 1",
+            (row["policy_no"],),
+        ).fetchone()
+        snap = _parse_json(snap_row["policy_snapshot_json"], {}) if snap_row else {}
+        out.append(
+            {
+                "id": row["id"],
+                "policy_no": row["policy_no"],
+                "kind": row["kind"],
+                "source_claim_id": row["source_claim_id"],
+                "due_date": row["due_date"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "holder_first_name": snap.get("holder_first_name"),
+                "make_model": (snap.get("vehicle") or {}).get("make_model"),
+            }
+        )
+    return out
+
+
 def list_customer_claims(conn, policy_no: str) -> list[dict]:
     rows = conn.execute(
         "SELECT * FROM claims WHERE policy_no=? ORDER BY created_at DESC", (policy_no,)
@@ -630,7 +866,17 @@ def list_customer_claims(conn, policy_no: str) -> list[dict]:
 
 def ops_summaries(conn) -> list[dict]:
     rows = conn.execute("SELECT * FROM claims ORDER BY created_at DESC").fetchall()
-    return [claim_summary(row) for row in rows]
+    unread = {
+        row["claim_id"]: int(row["c"])
+        for row in conn.execute(
+            "SELECT claim_id, COUNT(*) AS c FROM claim_messages"
+            " WHERE sender='customer' AND read_by_ops_at IS NULL GROUP BY claim_id"
+        )
+    }
+    items = [claim_summary(row) for row in rows]
+    for item in items:
+        item["unread_messages"] = unread.get(item["claim_id"], 0)
+    return items
 
 
 def filter_claims(summaries: list[dict], *, status=None, claim_type=None, city=None, garage_id=None, q=None, sort="newest") -> list[dict]:
@@ -661,6 +907,12 @@ def filter_claims(summaries: list[dict], *, status=None, claim_type=None, city=N
         items = sorted(items, key=lambda c: c.get("estimated_payable_inr") or 0)
     elif sort == "sla":
         items = sorted(items, key=lambda c: c["status_updated_at"])
+    elif sort == "activity":
+        items = sorted(
+            items,
+            key=lambda c: c.get("last_customer_activity_at") or c["created_at"],
+            reverse=True,
+        )
     else:
         items = sorted(items, key=lambda c: c["created_at"], reverse=True)
     return items
@@ -704,8 +956,9 @@ def create_invalid_intake(conn, policy: dict, cleaned: dict, evaluation: dict) -
         "documents_submitted": cleaned["documents_submitted"],
         "estimate": cleaned["estimate"],
         "garage_id": cleaned.get("garage_id"),
+        "custom_garage": cleaned.get("custom_garage"),
         "policy": policy_snapshot(policy),
-        "garage": garage_snapshot(lookup_garage(cleaned.get("garage_id"))),
+        "garage": cleaned_garage_snapshot(cleaned),
     }
     conn.execute(
         """INSERT INTO invalid_intakes (intake_id, policy_no, reg_no, claim_type, incident_date, reported_at,

@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS claims (
     status TEXT NOT NULL,
     status_updated_at TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    last_customer_activity_at TEXT,
     reminders_sent INTEGER NOT NULL DEFAULT 0,
     last_reminder_at TEXT,
     approved_amount_inr INTEGER,
@@ -121,6 +122,31 @@ CREATE TABLE IF NOT EXISTS invalid_intakes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_intakes_created ON invalid_intakes(created_at);
+
+CREATE TABLE IF NOT EXISTS claim_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id TEXT NOT NULL REFERENCES claims(claim_id) ON DELETE CASCADE,
+    sender TEXT NOT NULL CHECK(sender IN ('customer','ops')),
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    read_by_ops_at TEXT,
+    read_by_customer_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_claim ON claim_messages(claim_id);
+
+CREATE TABLE IF NOT EXISTS renewal_reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    policy_no TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'ZERO_DEP',
+    source_claim_id TEXT,
+    due_date TEXT,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    created_at TEXT NOT NULL,
+    UNIQUE(policy_no, kind)
+);
+
+CREATE INDEX IF NOT EXISTS idx_renewal_status ON renewal_reminders(status);
 """
 
 
